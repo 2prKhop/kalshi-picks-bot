@@ -1,4 +1,5 @@
-"""Kalshi AI picks bot: scans crypto, commodities & sports markets, asks an LLM for picks, posts them to Discord."""
+"""Kalshi AI picks bot: scans 15-minute crypto & commodity markets and sports markets, asks an LLM for picks,
+posts them to Discord."""
 import argparse
 import json
 import math
@@ -12,22 +13,8 @@ import requests
 
 KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
 
-# series ticker -> (asset label, Yahoo Finance symbol, Yahoo price tracks the settlement source closely)
-# Commodity series settle on Pyth/ICE prices that can sit far from Yahoo futures quotes, so for those the
-# price level is taken from the Kalshi strike ladder itself and Yahoo only supplies volatility and trend.
-SERIES = {
-    "KXBTCD": ("Bitcoin", "BTC-USD", True),
-    "KXETHD": ("Ethereum", "ETH-USD", True),
-    "KXSOLD": ("Solana", "SOL-USD", True),
-    "KXXRPD": ("XRP", "XRP-USD", True),
-    "KXDOGED": ("Dogecoin", "DOGE-USD", True),
-    "KXGOLDD": ("Gold", "GC=F", False),
-    "KXSILVERD": ("Silver", "SI=F", False),
-    "KXWTI": ("WTI crude oil", "CL=F", False),
-    "KXBRENTD": ("Brent crude oil", "BZ=F", False),
-    "KXNATGASD": ("Natural gas", "NG=F", False),
-    "KXCOPPERD": ("Copper", "HG=F", False),
-}
+FAST_CATEGORIES = ("Crypto", "Commodities")
+WINDOW_S = 15 * 60  # 15-minute markets open and close on UTC quarter hours
 
 STATE_FILE = os.environ.get("STATE_FILE") or "state.json"
 
@@ -78,63 +65,100 @@ def f(x):
         return 0.0
 
 
-def implied_median(markets):
-    """Strike where the 'above' ladder crosses 50% YES — the market's own estimate of the settlement price."""
-    pts = sorted((m["floor_strike"], (f(m.get("yes_bid_dollars")) + f(m.get("yes_ask_dollars"))) / 2)
-                 for m in markets if m.get("strike_type") == "greater" and m.get("floor_strike"))
-    for (k1, p1), (k2, p2) in zip(pts, pts[1:]):
-        if p1 >= 0.5 >= p2 and p1 != p2:
-            return round(k1 + (p1 - 0.5) / (p1 - p2) * (k2 - k1), 6)
-    return None
+def fast_label(title):
+    return re.sub(r"\s*(15|fifteen)[\s-]*(min(ute)?s?|m)\b.*$", "", title.strip(), flags=re.I).strip() or title
 
 
-def fetch_candidates(series, horizon_h, min_volume, per_event, exclude=()):
+def price_history(event):
+    """Per-minute prices from Kalshi's own settlement feed for this 15-minute event (last hour)."""
+    d = get_json(f"{KALSHI}/live_data/events/{event}", {"range": "1h"})["live_data"]["details"]
+    by_min = {}
+    for p in d.get("timeseries") or []:
+        by_min[p["t"] // 60000] = p["v"]
+    series = [by_min[k] for k in sorted(by_min)]
+    bars = (d.get("candlesticks") or {}).get("1M") or []
+    candles = [b["close"] for b in bars if b.get("close")]
+    return max(series, candles, key=len)
+
+
+def up_prob(price, target, minutes, vol_1m):
+    """No-drift random walk: chance the price ends the window at or above the target."""
+    if not (price and target and vol_1m and minutes > 0):
+        return None
+    sd = vol_1m * math.sqrt(minutes)
+    return 0.5 * math.erfc(-math.log(price / target) / (sd * math.sqrt(2)))
+
+
+def fetch_fast(min_minutes, exclude=()):
+    """The currently open 15-minute up/down market for every crypto & commodity series on Kalshi."""
     now = time.time()
     out = []
-    for s in series:
-        data = get_json(f"{KALSHI}/markets", {"series_ticker": s, "status": "open", "limit": 1000})
-        time.sleep(0.25)
-        markets = []
-        for m in data.get("markets", []):
-            close = datetime.fromisoformat(m["close_time"].replace("Z", "+00:00")).timestamp()
-            hours_left = (close - now) / 3600
-            yes_bid, yes_ask = f(m.get("yes_bid_dollars")), f(m.get("yes_ask_dollars"))
-            if not (0.5 <= hours_left <= horizon_h):
+    for cat in FAST_CATEGORIES:
+        for s in get_json(f"{KALSHI}/series", {"category": cat})["series"]:
+            if s.get("frequency") != "fifteen_min":
                 continue
-            if yes_ask <= 0 or yes_ask >= 1 or f(m.get("volume_24h_fp")) < min_volume:
-                continue
-            if not (0.05 <= (yes_bid + yes_ask) / 2 <= 0.95) or m["ticker"] in exclude:
-                continue
-            markets.append((close, m, hours_left))
-        if not markets:
-            continue
-        # keep only the soonest-closing event in each series, most liquid strikes first
-        soonest = min(c for c, _, _ in markets)
-        event = [x for x in markets if x[0] == soonest]
-        implied = implied_median([m for _, m, _ in event])
-        event.sort(key=lambda x: -f(x[1].get("volume_24h_fp")))
-        for _, m, hours_left in event[:per_event]:
-            out.append({
-                "ticker": m["ticker"],
-                "event": m["event_ticker"],
-                "series": s,
-                "sports": False,
-                "asset": SERIES.get(s, (s,))[0],
-                "implied_median": implied,
-                "title": m.get("title"),
-                "outcome": m.get("yes_sub_title") or m.get("subtitle"),
-                "hours_to_close": round(hours_left, 1),
-                "yes_bid": f(m.get("yes_bid_dollars")),
-                "yes_ask": f(m.get("yes_ask_dollars")),
-                "no_bid": f(m.get("no_bid_dollars")),
-                "no_ask": f(m.get("no_ask_dollars")),
-                "last_price": f(m.get("last_price_dollars")),
-                "volume_24h": int(f(m.get("volume_24h_fp"))),
-                "strike_type": m.get("strike_type"),
-                "floor": m.get("floor_strike"),
-                "cap": m.get("cap_strike"),
-            })
+            data = get_json(f"{KALSHI}/markets", {"series_ticker": s["ticker"], "status": "open", "limit": 20})
+            time.sleep(0.1)
+            for m in data.get("markets", []):
+                target = m.get("floor_strike")
+                if m.get("strike_type") != "greater_or_equal" or not target or m["ticker"] in exclude:
+                    continue
+                minutes = hours_until(m["close_time"], now) * 60
+                yes_bid, yes_ask = f(m.get("yes_bid_dollars")), f(m.get("yes_ask_dollars"))
+                if not (min_minutes <= minutes <= 15) or not (0 < yes_ask < 1):
+                    continue
+                if not (0.03 <= (yes_bid + yes_ask) / 2 <= 0.97):
+                    continue
+                try:
+                    hist = price_history(m["event_ticker"])
+                except Exception as e:  # live prices are best-effort context
+                    print(f"warn: no live prices for {m['event_ticker']}: {e}", file=sys.stderr)
+                    hist = []
+                price = hist[-1] if hist else None
+                rets = [math.log(b / a) for a, b in zip(hist[-61:], hist[-60:]) if a and b]
+                vol_1m = (math.sqrt(sum(r * r for r in rets) / len(rets)) if len(rets) >= 5 else None)
+
+                def chg(n):
+                    return round((price / hist[-n - 1] - 1) * 100, 3) if price and len(hist) > n else None
+
+                out.append({
+                    "ticker": m["ticker"],
+                    "event": m["event_ticker"],
+                    "series": s["ticker"],
+                    "sports": False,
+                    "kind": cat,
+                    "asset": fast_label(s["title"]),
+                    "title": m.get("title"),
+                    "outcome": m.get("yes_sub_title") or m.get("subtitle"),
+                    "target": target,
+                    "price_now": price,
+                    "pct_vs_target": round((price / target - 1) * 100, 3) if price else None,
+                    "vol_1m_pct": round(vol_1m * 100, 4) if vol_1m else None,
+                    "chg_15m_pct": chg(15),
+                    "chg_60m_pct": chg(len(hist) - 1) if hist else None,
+                    "stat_prob": up_prob(price, target, minutes, vol_1m),
+                    "minutes_left": round(minutes, 1),
+                    "hours_to_close": round(minutes / 60, 2),
+                    "resolve_ts": int(now + minutes * 60),
+                    "yes_bid": yes_bid,
+                    "yes_ask": yes_ask,
+                    "no_bid": f(m.get("no_bid_dollars")),
+                    "no_ask": f(m.get("no_ask_dollars")),
+                    "last_price": f(m.get("last_price_dollars")),
+                    "volume_24h": int(f(m.get("volume_fp"))),
+                })
+                break
     return out
+
+
+def wait_for_window(lo, hi):
+    """Post a few minutes into a 15-minute window so readers still have most of it left to act."""
+    into = (time.time() % WINDOW_S) / 60
+    if lo <= into <= hi:
+        return
+    delay = (lo - into) * 60 if into < lo else (15 - into + lo) * 60
+    print(f"waiting {delay / 60:.1f} min for the next 15-minute window", file=sys.stderr)
+    time.sleep(delay)
 
 
 def fetch_sports(top_series, horizon_h, min_volume, per_event, max_rows, min_hours, exclude=()):
@@ -161,18 +185,18 @@ def fetch_sports(top_series, horizon_h, min_volume, per_event, max_rows, min_hou
                 "event": m["event_ticker"],
                 "series": s["ticker"],
                 "sports": True,
+                "kind": "Sports",
                 "asset": s["title"].strip(),
-                "implied_median": None,
                 "title": m.get("title"),
                 "outcome": m.get("yes_sub_title") or m.get("subtitle"),
                 "hours_to_close": round(hours_left, 1),
+                "resolve_ts": int(now + hours_left * 3600),
                 "yes_bid": yes_bid,
                 "yes_ask": yes_ask,
                 "no_bid": f(m.get("no_bid_dollars")),
                 "no_ask": f(m.get("no_ask_dollars")),
                 "last_price": f(m.get("last_price_dollars")),
                 "volume_24h": int(f(m.get("volume_24h_fp"))),
-                "strike_type": None, "floor": None, "cap": None,
             })
     # most-traded events first, a couple of markets each, so the prompt stays inside free-tier token limits
     ranked = sorted(events.values(), key=lambda ms: -sum(m["volume_24h"] for m in ms))
@@ -185,34 +209,6 @@ def fetch_sports(top_series, horizon_h, min_volume, per_event, max_rows, min_hou
     return out[:max_rows]
 
 
-def fetch_underlyings(series):
-    out = {}
-    for s in series:
-        label, sym, proxy_ok = SERIES.get(s, (s, None, False))
-        if not sym or label in out:
-            continue
-        try:
-            j = get_json(f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}", {"interval": "1h", "range": "5d"})
-            res = j["chart"]["result"][0]
-            closes = [c for c in res["indicators"]["quote"][0]["close"] if c is not None]
-            price = res["meta"]["regularMarketPrice"]
-
-            def chg(n):
-                return round((price / closes[-n] - 1) * 100, 2) if len(closes) >= n else None
-
-            rets = [math.log(b / a) for a, b in zip(closes, closes[1:]) if a and b]
-            mean = sum(rets) / len(rets)
-            vol_1h = math.sqrt(sum((r - mean) ** 2 for r in rets) / (len(rets) - 1))
-            out[label] = {
-                "symbol": sym, "price": price, "tracks_settlement": proxy_ok, "vol_1h_pct": round(vol_1h * 100, 3),
-                "chg_1h_pct": chg(2), "chg_24h_pct": chg(25), "chg_5d_pct": chg(len(closes)),
-                "high_5d": round(max(closes), 4), "low_5d": round(min(closes), 4),
-            }
-        except Exception as e:  # underlying data is best-effort context
-            print(f"warn: no price for {sym}: {e}", file=sys.stderr)
-    return out
-
-
 # key prefix -> (OpenAI-compatible base URL, default model); "" is the OpenAI fallback
 OPENAI_COMPATIBLE = {
     "AIza": ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
@@ -222,80 +218,65 @@ OPENAI_COMPATIBLE = {
 }
 FALLBACK_MODEL = {"openai/gpt-oss-120b": "openai/gpt-oss-20b"}
 
-def stat_prob(c, und):
-    """Driftless lognormal P(YES) from the underlying's realized hourly volatility."""
-    if c.get("sports"):
-        return None
-    u = und.get(c["asset"])
-    if not u or not u.get("vol_1h_pct"):
-        return None
-    ref = u["price"] if u.get("tracks_settlement") else c.get("implied_median")
-    if not ref:
-        return None
-    sd = u["vol_1h_pct"] / 100 * math.sqrt(max(c["hours_to_close"], 0.05))
-    above = lambda k: 0.5 * math.erfc(-math.log(ref / k) / (sd * math.sqrt(2)))  # noqa: E731
-    lo, hi, t = c.get("floor"), c.get("cap"), c.get("strike_type")
-    if t == "greater" and lo:
-        return above(lo)
-    if t == "less" and hi:
-        return 1 - above(hi)
-    if t == "between" and lo and hi:
-        return above(lo) - above(hi)
-    return None
-
-
 PROMPT = """You are a disciplined prediction-market analyst. Current UTC time: {now}.
 
-Below are open Kalshi binary markets (prices in dollars per $1 contract; NO price = 1 - YES price) on
-crypto, commodities and sports, plus recent prices of the crypto/commodity underlyings.
+Below are open Kalshi binary markets (prices in dollars per $1 contract; NO price = 1 - YES price).
 Rank the {n} best trades where you believe the market price is most wrong, best first, giving a mix of
-sports and crypto/commodity picks. For each, choose YES or NO and estimate the true probability of YES.
+15-minute crypto/commodity picks and sports picks. For each, choose YES or NO and estimate the true probability of YES.
 
-Crypto/commodities: for assets with tracks_settlement=false the Yahoo price is a futures proxy that may
-differ from the settlement source, so use its % changes and volatility, not its level; implied_median is the
-price level the Kalshi strike ladder implies. stat_prob_yes is a driftless lognormal estimate from recent
-realized volatility (vol_1h_pct); treat it as a baseline and deviate only with a concrete reason.
-Sports: the market title says what YES means (game winner, spread, total, player prop...); hours_left is
-the time until the game is expected to finish. Use team/player strength, home advantage, schedule and
-matchup knowledge, but remember sports prices are sharp and you have no live injury news, so prefer
-modest, well-reasoned deviations.
+15-MINUTE CRYPTO & COMMODITY MARKETS: YES wins if the price at the end of the current 15-minute window is at
+or above the target (the price when the window opened). price_now and the % changes come from Kalshi's own
+settlement feed. stat_prob_yes is a no-drift random-walk estimate from price_now vs target, minutes_left and
+the typical 1-minute move (vol_1m_pct); treat it as the baseline and deviate only with a concrete reason such as
+strong momentum. Readers see these picks a minute or two after you write them.
+{fast}
 
-UNDERLYING PRICES:
-{underlyings}
+SPORTS MARKETS: the market title says what YES means (game winner, spread, total, player prop...).
+Use team/player strength, home advantage, schedule and matchup knowledge, but sports prices are sharp and you
+have no live injury news, so prefer modest, well-reasoned deviations.
+{sports}
 
-MARKETS:
-{markets}
+Your picks are posted to a Discord community of casual bettors, so write in plain, simple English with no
+jargon (avoid words like "lognormal", "volatility", "implied", "edge", "spread", "ladder"). Make sure the
+headline, win_condition and why all agree with the side you picked and with your fair_yes_prob.
 
 Respond with ONLY a JSON object of the form:
 {{"picks": [{{"ticker": "...", "side": "yes" or "no", "fair_yes_prob": 0.0-1.0,
-  "confidence": "low"|"medium"|"high", "reasoning": "1-2 sentences"}}],
-  "summary": "one-sentence market overview"}}"""
+  "confidence": "low"|"medium"|"high",
+  "headline": "short plain-English pick with no dates or times (the post shows them), e.g. 'Bitcoin finishes above $90,120' or 'Chiefs beat the Patriots'",
+  "win_condition": "one sentence: exactly what has to happen for this pick to win",
+  "why": "2-3 short sentences explaining the reasoning in everyday language, with the key numbers",
+  "risk": "one short sentence on what could make this pick lose"}}],
+  "summary": "one or two plain-English sentences on what's happening in these markets right now"}}"""
 
 
-def ask_llm(candidates, underlyings, n, attempts=3):
+def ask_llm(candidates, n, attempts=3):
     for i in range(attempts):
         try:
-            return _ask_llm(candidates, underlyings, n)
+            return _ask_llm(candidates, n)
         except (json.JSONDecodeError, KeyError, IndexError) as e:
             print(f"warn: unparseable AI response ({e}); retrying", file=sys.stderr)
             time.sleep(10)
     sys.exit("AI returned unparseable output")
 
 
-def _ask_llm(candidates, underlyings, n):
+def _ask_llm(candidates, n):
     key = env("AI_API_KEY") or env("OPENAI_API_KEY") or env("ANTHROPIC_API_KEY")
     if not key:
         sys.exit("Set AI_API_KEY (Gemini, Groq, OpenRouter, OpenAI or Anthropic key)")
-    rows = ["ticker|asset_or_league|market|yes_outcome|hours_left|yes_bid|yes_ask|last|vol_24h|implied_median|stat_prob_yes"]
+    blank = lambda v, fmt="{}": "" if v is None else fmt.format(v)  # noqa: E731
+    fast = ["ticker|asset|target|minutes_left|yes_bid|yes_ask|price_now|pct_vs_target|vol_1m_pct|chg_15m_pct|chg_60m_pct|stat_prob_yes"]
+    sports = ["ticker|league|market|yes_outcome|hours_until_game_ends|yes_bid|yes_ask|last|vol_24h"]
     for c in candidates:
-        sp = stat_prob(c, underlyings)
-        market = c["title"] if c.get("sports") else ""
-        rows.append(f"{c['ticker']}|{c['asset']}|{market}|{c['outcome']}|{c['hours_to_close']}|{c['yes_bid']:.2f}|"
-                    f"{c['yes_ask']:.2f}|{c['last_price']:.2f}|{c['volume_24h']}|{c['implied_median'] or ''}|{'' if sp is None else f'{sp:.2f}'}")
-    prompt = PROMPT.format(
-        now=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), n=n,
-        underlyings=json.dumps(underlyings, separators=(",", ":")), markets="\n".join(rows),
-    )
+        if c["sports"]:
+            sports.append(f"{c['ticker']}|{c['asset']}|{c['title']}|{c['outcome']}|{c['hours_to_close']}|"
+                          f"{c['yes_bid']:.2f}|{c['yes_ask']:.2f}|{c['last_price']:.2f}|{c['volume_24h']}")
+        else:
+            fast.append(f"{c['ticker']}|{c['asset']}|{c['target']}|{c['minutes_left']}|{c['yes_bid']:.2f}|{c['yes_ask']:.2f}|"
+                        f"{blank(c['price_now'])}|{blank(c['pct_vs_target'])}|{blank(c['vol_1m_pct'])}|"
+                        f"{blank(c['chg_15m_pct'])}|{blank(c['chg_60m_pct'])}|{blank(c['stat_prob'], '{:.2f}')}")
+    prompt = PROMPT.format(now=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), n=n,
+                           fast="\n".join(fast), sports="\n".join(sports))
     if key.startswith("sk-ant-"):
         model = env("AI_MODEL", "claude-sonnet-4-5")
         r = HTTP.post("https://api.anthropic.com/v1/messages", timeout=180, headers={
@@ -309,7 +290,7 @@ def _ask_llm(candidates, underlyings, n):
         body = {"model": model, "response_format": {"type": "json_object"},
                 "messages": [{"role": "user", "content": prompt}]}
         if "gpt-oss" in model:
-            body["reasoning_effort"] = "low"  # keeps hourly runs inside Groq's free daily token quota
+            body["reasoning_effort"] = "low"  # keeps frequent runs inside Groq's free daily token quota
         for attempt in range(5):
             r = HTTP.post(f"{env('AI_BASE_URL', base)}/chat/completions", timeout=180,
                           headers={"Authorization": f"Bearer {key}"}, json=body)
@@ -345,7 +326,9 @@ def build_picks(result, candidates):
         if price <= 0 or price >= 1:
             continue
         picks.append({**c, "side": side, "price": price, "fair": fair, "edge": fair - price,
-                      "confidence": p.get("confidence", "?"), "reasoning": p.get("reasoning", "")})
+                      "confidence": str(p.get("confidence") or "?").lower(),
+                      "headline": p.get("headline") or "", "win_condition": p.get("win_condition") or "",
+                      "why": p.get("why") or p.get("reasoning") or "", "risk": p.get("risk") or ""})
     return picks
 
 
@@ -369,30 +352,57 @@ def choose(picks, n, min_each):
     return sorted(chosen[:n], key=lambda p: -p["edge"])
 
 
+GUIDE = ("-# How to read: each pick is a Kalshi contract that pays **$1** if it wins and $0 if it loses. "
+         "**Cost** is what one contract costs now. **AI chance** is how likely the AI thinks it is to win, vs. the "
+         "**market chance** implied by the price. Picks are sorted best value first. Not financial advice.")
+CONFIDENCE = {"high": "High", "medium": "Medium", "low": "Low"}
+
+
+def describe(p):
+    price = p["price"]
+    contracts = int(10 // price)
+    now_line = ""
+    if not p["sports"] and p.get("price_now"):
+        where = "above" if p["price_now"] >= p["target"] else "below"
+        now_line = (f"**Right now:** {p['asset']} is at {p['price_now']:,.6g}, {abs(p['pct_vs_target']):.3f}% {where} "
+                    f"the {p['target']:,.6g} target, with ~{p['minutes_left']:.0f} min left in the window.")
+    return "\n\n".join(x for x in [
+        f"**The bet:** Buy **{p['side'].upper()}** on *{p['title']}*" + ("" if p["sports"] else f" ({p['outcome']})"),
+        now_line,
+        f"**You win if:** {p['win_condition']}" if p["win_condition"] else "",
+        f"**Why:** {p['why']}" if p["why"] else "",
+        f"**Risk:** {p['risk']}" if p["risk"] else "",
+        f"**Example:** $10 buys {contracts} contracts at {price * 100:.0f}¢. If it wins they pay "
+        f"**${contracts:.2f}** (profit ${contracts - contracts * price:.2f}, before fees).",
+    ] if x)[:950]  # Discord caps all embeds in one message at 6000 characters
+
+
 def post_discord(webhook, picks, summary, model, dry_run):
     colors = {"yes": 0x2ECC71, "no": 0xE74C3C}
     embeds = []
-    for p in picks[:10]:
+    for i, p in enumerate(picks[:10], 1):
+        kind = p["kind"] if p["sports"] else f"{p['kind']} 15-min"
+        headline = p["headline"] or (p["title"] if p["sports"] else p["outcome"])
         embeds.append({
-            "title": (f"{p['asset']}: {p['side'].upper()} — {p['title']}" if p["sports"] and p["title"]
-                      else f"{p['asset']}: {p['side'].upper()} — {p['outcome']}")[:256],
+            "author": {"name": f"Pick #{i} • {kind} • {p['asset']}"[:256]},
+            "title": f"{p['side'].upper()}: {headline}"[:256],
             "url": f"https://kalshi.com/markets/{p['series'].lower()}",
             "color": colors[p["side"]],
-            "description": p["reasoning"],
+            "description": describe(p),
             "fields": [
-                {"name": "Buy price", "value": f"{p['price'] * 100:.0f}¢", "inline": True},
-                {"name": "AI fair value", "value": f"{p['fair'] * 100:.0f}¢", "inline": True},
-                {"name": "Edge", "value": f"{p['edge'] * 100:+.0f}¢", "inline": True},
-                {"name": "Confidence", "value": str(p["confidence"]).title(), "inline": True},
-                {"name": "Game ends in" if p["sports"] else "Closes in", "value": f"~{p['hours_to_close']}h", "inline": True},
+                {"name": "Cost", "value": f"{p['price'] * 100:.0f}¢ → pays $1", "inline": True},
+                {"name": "AI chance", "value": f"{p['fair'] * 100:.0f}%", "inline": True},
+                {"name": "Market chance", "value": f"{p['price'] * 100:.0f}%", "inline": True},
+                {"name": "Confidence", "value": CONFIDENCE.get(p["confidence"], "?"), "inline": True},
+                {"name": "Game ends" if p["sports"] else "Settles", "value": f"<t:{p['resolve_ts']}:R>", "inline": True},
                 {"name": "Ticker", "value": f"`{p['ticker']}`", "inline": True},
             ],
         })
     payload = {
         "username": "Kalshi AI Picks",
-        "content": f"**AI picks — crypto, commodities & sports** ({datetime.now(timezone.utc):%b %d %H:%M} UTC)\n"
-                   f"{summary}\n-# Model: {model}. Not financial advice.",
+        "content": (f"## AI picks — 15-min crypto & commodities + sports\n{summary}\n{GUIDE}\n-# Model: {model}")[:2000],
         "embeds": embeds,
+        "allowed_mentions": {"parse": []},
     }
     if dry_run:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -408,19 +418,20 @@ def post_discord(webhook, picks, summary, model, dry_run):
 def run_once(args):
     state = load_state()
     recent = {t for t, ts in state.get("posted", {}).items() if time.time() - ts < args.repeat_hours * 3600}
-    series = [s.strip() for s in env("SERIES", ",".join(SERIES)).split(",") if s.strip()]
-    candidates = fetch_candidates(series, args.horizon, args.min_volume, args.per_event, recent)
+    candidates = []
     if args.sports_series > 0:
-        sports = fetch_sports(args.sports_series, args.sports_horizon, args.sports_min_volume, 2,
-                              args.sports_rows, args.sports_min_hours, recent)
-        print(f"{len(sports)} sports candidates", file=sys.stderr)
-        candidates += sports
-    print(f"{len(candidates)} candidate markets ({len(recent)} recently posted skipped)", file=sys.stderr)
+        candidates = fetch_sports(args.sports_series, args.sports_horizon, args.sports_min_volume, 2,
+                                  args.sports_rows, args.sports_min_hours, recent)
+        print(f"{len(candidates)} sports candidates", file=sys.stderr)
+    if not args.no_wait:
+        wait_for_window(args.window_start, args.window_end)
+    fast = fetch_fast(args.min_minutes_left, recent)
+    print(f"{len(fast)} 15-minute crypto/commodity candidates", file=sys.stderr)
+    candidates += fast
     if not candidates:
-        print("no liquid markets in window; skipping", file=sys.stderr)
+        print("no liquid markets right now; skipping", file=sys.stderr)
         return
-    underlyings = fetch_underlyings(series)
-    result, model = ask_llm(candidates, underlyings, args.picks + 3)
+    result, model = ask_llm(candidates, args.picks + 2)
     picks = choose(build_picks(result, candidates), args.picks, args.min_each)
     if not picks:
         print("model returned no valid picks", file=sys.stderr)
@@ -432,9 +443,12 @@ def run_once(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--picks", type=int, default=int(env("NUM_PICKS", 5)))
-    ap.add_argument("--horizon", type=float, default=float(env("HORIZON_HOURS", 30)), help="max hours until close")
-    ap.add_argument("--min-volume", type=float, default=float(env("MIN_VOLUME_24H", 50)))
-    ap.add_argument("--per-event", type=int, default=int(env("STRIKES_PER_EVENT", 3)))
+    ap.add_argument("--window-start", type=float, default=float(env("WINDOW_START_MIN", 2)),
+                    help="post no earlier than N minutes into a 15-minute window")
+    ap.add_argument("--window-end", type=float, default=float(env("WINDOW_END_MIN", 5)),
+                    help="if later than N minutes into a window, wait for the next one")
+    ap.add_argument("--min-minutes-left", type=float, default=float(env("MIN_MINUTES_LEFT", 4)))
+    ap.add_argument("--no-wait", action="store_true", help="don't wait for the start of a 15-minute window")
     ap.add_argument("--sports-series", type=int, default=int(env("SPORTS_SERIES", 200)),
                     help="scan this many of the most-traded Kalshi sports series (0 disables sports)")
     ap.add_argument("--sports-horizon", type=float, default=float(env("SPORTS_HORIZON_HOURS", 36)))

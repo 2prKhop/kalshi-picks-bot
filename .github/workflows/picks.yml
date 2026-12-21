@@ -1,7 +1,7 @@
 name: Kalshi AI picks
 on:
   schedule:
-    - cron: "7,37 * * * *"  # every 30 minutes (off the hour, when GitHub's scheduler is less busy)
+    - cron: "10,40 * * * *"  # every 30 minutes; the bot then lines its post up with a fresh 15-minute window
   workflow_dispatch:
 concurrency:
   group: picks
@@ -9,7 +9,7 @@ concurrency:
 jobs:
   picks:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

@@ -1,10 +1,13 @@
 # Kalshi AI Picks Bot
 
-Scans open Kalshi crypto & commodities markets (BTC, ETH, SOL, XRP, DOGE, gold, silver, WTI, Brent, natgas, copper)
-and sports markets (games, spreads, totals and props across the 200 most-traded Kalshi sports series: NFL, NBA, NHL,
-MLB, college, soccer, tennis, esports, MMA, ...), adds live underlying prices, asks an LLM for the best mispriced
-YES/NO picks, and posts 5 of them to a Discord channel every 30 minutes. Markets already picked in the last 24h are skipped,
-so each post brings new picks.
+Every 30 minutes, scans Kalshi's **15-minute** crypto & commodity markets (BTC, ETH, SOL, XRP, DOGE, BNB, HYPE, NEAR,
+Zcash, gold, silver, WTI, Brent, natgas, copper, platinum, palladium, ... discovered automatically) and sports markets
+(games, spreads, totals and props across the 200 most-traded Kalshi sports series), asks an LLM for the best
+mispriced YES/NO picks, and posts 5 plain-English picks to a Discord channel.
+
+For the 15-minute markets the bot reads the live price from Kalshi's own settlement feed, compares it to the window's
+target, and posts 2–5 minutes into a window so readers still have ~10 minutes to act. Sports markets already picked in
+the last 24h are skipped, so each post brings new picks.
 
 Not financial advice. The bot only posts picks; it never trades.
 
@@ -24,9 +27,10 @@ python bot.py --loop 30          # post every 30 minutes
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
 | `--picks` | `NUM_PICKS` | 5 | Picks per post |
-| `--horizon` | `HORIZON_HOURS` | 30 | Crypto/commodity markets closing within N hours |
-| `--min-volume` | `MIN_VOLUME_24H` | 50 | Min 24h contracts traded |
-| `--per-event` | `STRIKES_PER_EVENT` | 3 | Strikes per crypto/commodity event sent to the AI |
+| `--window-start` | `WINDOW_START_MIN` | 2 | Post no earlier than N min into a 15-minute window |
+| `--window-end` | `WINDOW_END_MIN` | 5 | If later than N min into a window, wait for the next one |
+| `--min-minutes-left` | `MIN_MINUTES_LEFT` | 4 | Skip 15-minute markets with less time left |
+| `--no-wait` | | | Post immediately instead of lining up with a window |
 | `--sports-series` | `SPORTS_SERIES` | 200 | Most-traded sports series to scan (0 = no sports) |
 | `--sports-horizon` | `SPORTS_HORIZON_HOURS` | 36 | Games finishing within N hours |
 | `--sports-min-hours` | `SPORTS_MIN_HOURS` | 2.5 | Skip games finishing sooner (likely in progress) |
@@ -36,10 +40,9 @@ python bot.py --loop 30          # post every 30 minutes
 | `--repeat-hours` | `REPEAT_COOLDOWN_HOURS` | 24 | Don't re-post a market picked within N hours |
 | `--loop` | `INTERVAL_MINUTES` | 0 | Repeat every N minutes (0 = once) |
 | | `AI_MODEL` | per provider | Override model |
-| | `SERIES` | built-in list | Comma-separated Kalshi series tickers |
 
 ## Scheduled runs (GitHub Actions)
 
-`.github/workflows/picks.yml` runs every 30 minutes (at :07 and :37) and caches `state.json` between runs so picks don't repeat.
+`.github/workflows/picks.yml` starts every 30 minutes (at :10 and :40), lines up with the next 15-minute window, and caches `state.json` between runs so picks don't repeat.
 On Groq's free tier it uses `openai/gpt-oss-120b` and falls back to `openai/gpt-oss-20b` if the daily quota runs out. Add repo secrets `DISCORD_WEBHOOK_URL` and `AI_API_KEY`
 (Settings → Secrets and variables → Actions). Trigger manually from the Actions tab.
