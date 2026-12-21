@@ -1,0 +1,262 @@
+"""Kalshi AI picks bot: scans crypto & commodities markets, asks an LLM for picks, posts them to Discord."""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timezone
+
+import requests
+
+KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
+
+# series ticker -> (asset label, Yahoo Finance symbol for the underlying)
+SERIES = {
+    "KXBTCD": ("Bitcoin", "BTC-USD"),
+    "KXETHD": ("Ethereum", "ETH-USD"),
+    "KXSOLD": ("Solana", "SOL-USD"),
+    "KXXRPD": ("XRP", "XRP-USD"),
+    "KXDOGED": ("Dogecoin", "DOGE-USD"),
+    "KXGOLDD": ("Gold", "GC=F"),
+    "KXSILVERD": ("Silver", "SI=F"),
+    "KXWTI": ("WTI crude oil", "CL=F"),
+    "KXBRENTD": ("Brent crude oil", "BZ=F"),
+    "KXNATGASD": ("Natural gas", "NG=F"),
+    "KXCOPPERD": ("Copper", "HG=F"),
+}
+
+HTTP = requests.Session()
+HTTP.headers["User-Agent"] = "Mozilla/5.0 (kalshi-picks-bot)"
+
+
+def env(name, default=None):
+    v = os.environ.get(name)
+    return v if v not in (None, "") else default
+
+
+def get_json(url, params=None, retries=5):
+    for attempt in range(retries):
+        r = HTTP.get(url, params=params, timeout=30)
+        if r.status_code == 429 or r.status_code >= 500:
+            time.sleep(1.5 * (attempt + 1))
+            continue
+        r.raise_for_status()
+        return r.json()
+    r.raise_for_status()
+
+
+def f(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def fetch_candidates(series, horizon_h, min_volume, per_event):
+    now = time.time()
+    out = []
+    for s in series:
+        data = get_json(f"{KALSHI}/markets", {"series_ticker": s, "status": "open", "limit": 1000})
+        time.sleep(0.25)
+        markets = []
+        for m in data.get("markets", []):
+            close = datetime.fromisoformat(m["close_time"].replace("Z", "+00:00")).timestamp()
+            hours_left = (close - now) / 3600
+            yes_bid, yes_ask = f(m.get("yes_bid_dollars")), f(m.get("yes_ask_dollars"))
+            if not (0.25 <= hours_left <= horizon_h):
+                continue
+            if yes_ask <= 0 or yes_ask >= 1 or f(m.get("volume_24h_fp")) < min_volume:
+                continue
+            if not (0.05 <= (yes_bid + yes_ask) / 2 <= 0.95):
+                continue
+            markets.append((close, m, hours_left))
+        if not markets:
+            continue
+        # keep only the soonest-closing event in each series, most liquid strikes first
+        soonest = min(c for c, _, _ in markets)
+        event = [x for x in markets if x[0] == soonest]
+        event.sort(key=lambda x: -f(x[1].get("volume_24h_fp")))
+        for _, m, hours_left in event[:per_event]:
+            out.append({
+                "ticker": m["ticker"],
+                "series": s,
+                "asset": SERIES.get(s, (s, None))[0],
+                "title": m.get("title"),
+                "outcome": m.get("yes_sub_title") or m.get("subtitle"),
+                "hours_to_close": round(hours_left, 1),
+                "yes_bid": f(m.get("yes_bid_dollars")),
+                "yes_ask": f(m.get("yes_ask_dollars")),
+                "no_bid": f(m.get("no_bid_dollars")),
+                "no_ask": f(m.get("no_ask_dollars")),
+                "last_price": f(m.get("last_price_dollars")),
+                "volume_24h": int(f(m.get("volume_24h_fp"))),
+                "rules": (m.get("rules_primary") or "")[:300],
+            })
+    return out
+
+
+def fetch_underlyings(series):
+    out = {}
+    for s in series:
+        label, sym = SERIES.get(s, (s, None))
+        if not sym or label in out:
+            continue
+        try:
+            j = get_json(f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}", {"interval": "1h", "range": "5d"})
+            res = j["chart"]["result"][0]
+            closes = [c for c in res["indicators"]["quote"][0]["close"] if c is not None]
+            price = res["meta"]["regularMarketPrice"]
+
+            def chg(n):
+                return round((price / closes[-n] - 1) * 100, 2) if len(closes) >= n else None
+
+            out[label] = {
+                "symbol": sym, "price": price,
+                "chg_1h_pct": chg(2), "chg_24h_pct": chg(25), "chg_5d_pct": chg(len(closes)),
+                "high_5d": round(max(closes), 4), "low_5d": round(min(closes), 4),
+            }
+        except Exception as e:  # underlying data is best-effort context
+            print(f"warn: no price for {sym}: {e}", file=sys.stderr)
+    return out
+
+
+PROMPT = """You are a disciplined prediction-market analyst. Current UTC time: {now}.
+
+Below are open Kalshi binary markets on crypto and commodities (prices in dollars per $1 contract),
+plus recent prices of the underlying assets. Pick the {n} best trades where you believe the market
+price is wrong. For each, choose YES or NO, and estimate the true probability of YES.
+Prefer picks with a clear edge after the spread; it's fine to return fewer than {n} if edges are thin.
+
+UNDERLYING PRICES:
+{underlyings}
+
+MARKETS:
+{markets}
+
+Respond with ONLY a JSON object of the form:
+{{"picks": [{{"ticker": "...", "side": "yes" or "no", "fair_yes_prob": 0.0-1.0,
+  "confidence": "low"|"medium"|"high", "reasoning": "1-2 sentences"}}],
+  "summary": "one-sentence market overview"}}"""
+
+
+def ask_llm(candidates, underlyings, n):
+    key = env("AI_API_KEY") or env("OPENAI_API_KEY") or env("ANTHROPIC_API_KEY")
+    if not key:
+        sys.exit("Set AI_API_KEY (OpenAI or Anthropic key)")
+    compact = [{k: v for k, v in c.items() if k not in ("series", "rules")} for c in candidates]
+    prompt = PROMPT.format(
+        now=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), n=n,
+        underlyings=json.dumps(underlyings, indent=1), markets=json.dumps(compact, indent=1),
+    )
+    if key.startswith("sk-ant-"):
+        model = env("AI_MODEL", "claude-sonnet-4-5")
+        r = HTTP.post("https://api.anthropic.com/v1/messages", timeout=180, headers={
+            "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json",
+        }, json={"model": model, "max_tokens": 2000, "messages": [{"role": "user", "content": prompt}]})
+        r.raise_for_status()
+        text = "".join(b.get("text", "") for b in r.json()["content"])
+    else:
+        model = env("AI_MODEL", "gpt-4.1")
+        r = HTTP.post("https://api.openai.com/v1/chat/completions", timeout=180, headers={
+            "Authorization": f"Bearer {key}",
+        }, json={"model": model, "response_format": {"type": "json_object"},
+                 "messages": [{"role": "user", "content": prompt}]})
+        r.raise_for_status()
+        text = r.json()["choices"][0]["message"]["content"]
+    m = re.search(r"\{.*\}", text, re.S)
+    return json.loads(m.group(0) if m else text), model
+
+
+def build_picks(result, candidates):
+    by_ticker = {c["ticker"]: c for c in candidates}
+    picks = []
+    for p in result.get("picks", []):
+        c = by_ticker.get(p.get("ticker"))
+        side = str(p.get("side", "")).lower()
+        if not c or side not in ("yes", "no"):
+            continue
+        fair_yes = min(max(f(p.get("fair_yes_prob")), 0.0), 1.0)
+        price = c["yes_ask"] if side == "yes" else c["no_ask"]
+        fair = fair_yes if side == "yes" else 1 - fair_yes
+        if price <= 0 or price >= 1:
+            continue
+        picks.append({**c, "side": side, "price": price, "fair": fair, "edge": fair - price,
+                      "confidence": p.get("confidence", "?"), "reasoning": p.get("reasoning", "")})
+    return picks
+
+
+def post_discord(webhook, picks, summary, model, dry_run):
+    colors = {"yes": 0x2ECC71, "no": 0xE74C3C}
+    embeds = []
+    for p in picks[:10]:
+        embeds.append({
+            "title": f"{p['asset']}: {p['side'].upper()} — {p['outcome']}",
+            "url": f"https://kalshi.com/markets/{p['series'].lower()}",
+            "color": colors[p["side"]],
+            "description": p["reasoning"],
+            "fields": [
+                {"name": "Buy price", "value": f"{p['price'] * 100:.0f}¢", "inline": True},
+                {"name": "AI fair value", "value": f"{p['fair'] * 100:.0f}¢", "inline": True},
+                {"name": "Edge", "value": f"{p['edge'] * 100:+.0f}¢", "inline": True},
+                {"name": "Confidence", "value": str(p["confidence"]).title(), "inline": True},
+                {"name": "Closes in", "value": f"{p['hours_to_close']}h", "inline": True},
+                {"name": "Ticker", "value": f"`{p['ticker']}`", "inline": True},
+            ],
+        })
+    payload = {
+        "username": "Kalshi AI Picks",
+        "content": f"**AI picks — crypto & commodities** ({datetime.now(timezone.utc):%b %d %H:%M} UTC)\n"
+                   f"{summary}\n-# Model: {model}. Not financial advice.",
+        "embeds": embeds,
+    }
+    if dry_run or not webhook:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+    r = HTTP.post(webhook, json=payload, timeout=30)
+    r.raise_for_status()
+    print(f"posted {len(embeds)} picks to Discord")
+
+
+def run_once(args):
+    series = [s.strip() for s in env("SERIES", ",".join(SERIES)).split(",") if s.strip()]
+    candidates = fetch_candidates(series, args.horizon, args.min_volume, args.per_event)
+    print(f"{len(candidates)} candidate markets", file=sys.stderr)
+    if not candidates:
+        print("no liquid markets in window; skipping", file=sys.stderr)
+        return
+    underlyings = fetch_underlyings(series)
+    result, model = ask_llm(candidates, underlyings, args.picks)
+    picks = build_picks(result, candidates)
+    picks = [p for p in picks if p["edge"] >= args.min_edge] or picks
+    picks.sort(key=lambda p: -p["edge"])
+    if not picks:
+        print("model returned no valid picks", file=sys.stderr)
+        return
+    post_discord(env("DISCORD_WEBHOOK_URL"), picks[: args.picks], result.get("summary", ""), model, args.dry_run)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--picks", type=int, default=int(env("NUM_PICKS", 5)))
+    ap.add_argument("--horizon", type=float, default=float(env("HORIZON_HOURS", 30)), help="max hours until close")
+    ap.add_argument("--min-volume", type=float, default=float(env("MIN_VOLUME_24H", 50)))
+    ap.add_argument("--min-edge", type=float, default=float(env("MIN_EDGE", 0.03)), help="min edge in dollars")
+    ap.add_argument("--per-event", type=int, default=int(env("STRIKES_PER_EVENT", 8)))
+    ap.add_argument("--loop", type=float, default=float(env("INTERVAL_MINUTES", 0)), help="repeat every N minutes")
+    ap.add_argument("--dry-run", action="store_true", help="print the Discord payload instead of posting")
+    args = ap.parse_args()
+    while True:
+        try:
+            run_once(args)
+        except Exception as e:
+            if not args.loop:
+                raise
+            print(f"error: {e}", file=sys.stderr)
+        if not args.loop:
+            break
+        time.sleep(args.loop * 60)
+
+
+if __name__ == "__main__":
+    main()
