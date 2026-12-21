@@ -54,8 +54,43 @@ def save_state(state, posted, keep_h=72):
     now = time.time()
     seen = {t: ts for t, ts in state.get("posted", {}).items() if now - ts < keep_h * 3600}
     seen.update({p["ticker"]: now for p in posted})
+    pending = state.get("open", []) + [
+        {"ticker": p["ticker"], "side": p["side"], "group": "Sports" if p["sports"] else "15-min", "ts": now}
+        for p in posted]
     with open(STATE_FILE, "w") as fh:
-        json.dump({"posted": seen}, fh)
+        json.dump({"posted": seen, "open": pending, "record": state.get("record", {})}, fh)
+
+
+def grade(state, max_age_days=10):
+    """Check Kalshi for posted picks that have settled and add them to the win/loss record."""
+    record, still_open = state.setdefault("record", {}), []
+    for p in state.get("open", []):
+        try:
+            m = get_json(f"{KALSHI}/markets/{p['ticker']}")["market"]
+        except Exception as e:  # noqa: BLE001 - try again next run
+            print(f"warn: couldn't check {p['ticker']}: {e}", file=sys.stderr)
+            still_open.append(p)
+            continue
+        if m.get("result") in ("yes", "no"):
+            wl = record.setdefault(p["group"], [0, 0])
+            wl[0 if m["result"] == p["side"] else 1] += 1
+        elif m.get("status") not in ("finalized", "settled") and time.time() - p["ts"] < max_age_days * 86400:
+            still_open.append(p)
+        time.sleep(0.1)
+    state["open"] = still_open
+
+
+def record_line(record):
+    def pct(w, l):
+        return f"{w}-{l} ({w / (w + l) * 100:.0f}%)"
+    total = [sum(v[0] for v in record.values()), sum(v[1] for v in record.values())]
+    if not sum(total):
+        return "**Win rate:** tracking starts with these picks."
+    parts = [f"**Win rate:** {pct(*total)}"]
+    for name, label in (("15-min", "15-min crypto & commodities"), ("Sports", "sports")):
+        if sum(record.get(name, [0, 0])):
+            parts.append(f"{label} {pct(*record[name])}")
+    return " · ".join(parts)
 
 
 def f(x):
@@ -524,7 +559,7 @@ def describe(p):
     ] if x)[:950]  # Discord caps all embeds in one message at 6000 characters
 
 
-def post_discord(webhook, picks, summary, model, dry_run):
+def post_discord(webhook, picks, summary, model, dry_run, record=None):
     colors = {"yes": 0x2ECC71, "no": 0xE74C3C}
     embeds = []
     for i, p in enumerate(picks[:10], 1):
@@ -548,7 +583,7 @@ def post_discord(webhook, picks, summary, model, dry_run):
     payload = {
         "username": "Kalshi AI Picks",
         "content": (f"## AI picks — 15-min crypto & commodities{' + sports' if any(p['sports'] for p in picks) else ''}"
-                    f"\n{summary}\n{GUIDE}\n-# Model: {model}")[:2000],
+                    f"\n{record_line(record or {})}\n{GUIDE}\n-# Model: {model}")[:2000],
         "embeds": embeds,
         "allowed_mentions": {"parse": []},
     }
@@ -565,6 +600,9 @@ def post_discord(webhook, picks, summary, model, dry_run):
 
 def run_once(args):
     state = load_state()
+    grade(state)
+    if not args.dry_run:
+        save_state(state, [])
     recent = {t for t, ts in state.get("posted", {}).items() if time.time() - ts < args.repeat_hours * 3600}
     window = time.time() if args.no_wait else target_window(args.window_end)
     # sports picks join the post on the hour (the :00 window); the other quarter hours are 15-minute markets only
@@ -598,7 +636,8 @@ def run_once(args):
     if not picks:
         print("no valid picks this time", file=sys.stderr)
         return
-    if post_discord(env("DISCORD_WEBHOOK_URL"), picks, result.get("summary", ""), model, args.dry_run):
+    if post_discord(env("DISCORD_WEBHOOK_URL"), picks, result.get("summary", ""), model, args.dry_run,
+                    state.get("record")):
         save_state(state, picks)
 
 

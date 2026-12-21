@@ -1,6 +1,6 @@
 # Kalshi AI Picks Bot
 
-Every 15 minutes, posts up to 5 plain-English picks to a Discord channel from:
+Every 15 minutes, posts up to 5 plain-English picks to a Discord channel, with the bot's running win rate (graded from Kalshi's settled results), from:
 
 - **15-minute crypto & commodity markets** (BTC, ETH, SOL, XRP, DOGE, gold, silver, oil, natgas, copper, ...,
   discovered automatically). The bot reads the live price from Kalshi's own settlement feed and only picks the side
