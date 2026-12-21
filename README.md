@@ -3,7 +3,7 @@
 Scans open Kalshi crypto & commodities markets (BTC, ETH, SOL, XRP, DOGE, gold, silver, WTI, Brent, natgas, copper)
 and sports markets (games, spreads, totals and props across the 200 most-traded Kalshi sports series: NFL, NBA, NHL,
 MLB, college, soccer, tennis, esports, MMA, ...), adds live underlying prices, asks an LLM for the best mispriced
-YES/NO picks, and posts 5 of them to a Discord channel every hour. Markets already picked in the last 24h are skipped,
+YES/NO picks, and posts 5 of them to a Discord channel every 30 minutes. Markets already picked in the last 24h are skipped,
 so each post brings new picks.
 
 Not financial advice. The bot only posts picks; it never trades.
@@ -16,7 +16,7 @@ export DISCORD_WEBHOOK_URL=...   # Discord channel → Edit → Integrations →
 export AI_API_KEY=...            # Gemini (AIza…, free), Groq (gsk_…, free), OpenRouter, OpenAI or Anthropic
 python bot.py --dry-run          # print the Discord message instead of posting
 python bot.py                    # post once
-python bot.py --loop 60          # post every hour
+python bot.py --loop 30          # post every 30 minutes
 ```
 
 ## Options (flag / env var)
@@ -40,6 +40,6 @@ python bot.py --loop 60          # post every hour
 
 ## Scheduled runs (GitHub Actions)
 
-`.github/workflows/picks.yml` runs every hour (at :07) and caches `state.json` between runs so picks don't repeat.
+`.github/workflows/picks.yml` runs every 30 minutes (at :07 and :37) and caches `state.json` between runs so picks don't repeat.
 On Groq's free tier it uses `openai/gpt-oss-120b` and falls back to `openai/gpt-oss-20b` if the daily quota runs out. Add repo secrets `DISCORD_WEBHOOK_URL` and `AI_API_KEY`
 (Settings → Secrets and variables → Actions). Trigger manually from the Actions tab.

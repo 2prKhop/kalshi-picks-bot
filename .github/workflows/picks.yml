@@ -1,7 +1,7 @@
 name: Kalshi AI picks
 on:
   schedule:
-    - cron: "7 * * * *"  # every hour (a few minutes past, when GitHub's scheduler is less busy)
+    - cron: "7,37 * * * *"  # every 30 minutes (off the hour, when GitHub's scheduler is less busy)
   workflow_dispatch:
 concurrency:
   group: picks
