@@ -226,8 +226,8 @@ Rank the {n} best trades where you believe the market price is most wrong, best 
 
 15-MINUTE CRYPTO & COMMODITY MARKETS: YES wins if the price at the end of the current 15-minute window is at
 or above the target (the price when the window opened). price_now and the % changes come from Kalshi's own
-settlement feed. stat_prob_yes is a no-drift random-walk estimate from price_now vs target, minutes_left and
-the typical 1-minute move (vol_1m_pct); treat it as the baseline and deviate only with a concrete reason such as
+settlement feed (all % values are already percentages, e.g. +0.120% means a 0.12% move). stat_prob_yes is a
+no-drift random-walk estimate from price_now vs target, minutes_left and the typical 1-minute move; treat it as the baseline and deviate only with a concrete reason such as
 strong momentum. Readers see these picks a minute or two after you write them.
 {fast}
 
@@ -238,7 +238,8 @@ have no live injury news, so prefer modest, well-reasoned deviations.
 
 Your picks are posted to a Discord community of casual bettors, so write in plain, simple English with no
 jargon (avoid words like "lognormal", "volatility", "implied", "edge", "spread", "ladder"). Make sure the
-headline, win_condition and why all agree with the side you picked and with your fair_yes_prob.
+headline, win_condition and why all agree with the side you picked and with your fair_yes_prob. Write chances as
+percentages (e.g. "about 70%") and prices with a $ sign.
 
 Respond with ONLY a JSON object of the form:
 {{"picks": [{{"ticker": "...", "side": "yes" or "no", "fair_yes_prob": 0.0-1.0,
@@ -265,7 +266,7 @@ def _ask_llm(candidates, n):
     if not key:
         sys.exit("Set AI_API_KEY (Gemini, Groq, OpenRouter, OpenAI or Anthropic key)")
     blank = lambda v, fmt="{}": "" if v is None else fmt.format(v)  # noqa: E731
-    fast = ["ticker|asset|target|minutes_left|yes_bid|yes_ask|price_now|pct_vs_target|vol_1m_pct|chg_15m_pct|chg_60m_pct|stat_prob_yes"]
+    fast = ["ticker|asset|target|minutes_left|yes_bid|yes_ask|price_now|now_vs_target|typical_1min_move|change_15m|change_60m|stat_prob_yes"]
     sports = ["ticker|league|market|yes_outcome|hours_until_game_ends|yes_bid|yes_ask|last|vol_24h"]
     for c in candidates:
         if c["sports"]:
@@ -273,8 +274,9 @@ def _ask_llm(candidates, n):
                           f"{c['yes_bid']:.2f}|{c['yes_ask']:.2f}|{c['last_price']:.2f}|{c['volume_24h']}")
         else:
             fast.append(f"{c['ticker']}|{c['asset']}|{c['target']}|{c['minutes_left']}|{c['yes_bid']:.2f}|{c['yes_ask']:.2f}|"
-                        f"{blank(c['price_now'])}|{blank(c['pct_vs_target'])}|{blank(c['vol_1m_pct'])}|"
-                        f"{blank(c['chg_15m_pct'])}|{blank(c['chg_60m_pct'])}|{blank(c['stat_prob'], '{:.2f}')}")
+                        f"{blank(c['price_now'])}|{blank(c['pct_vs_target'], '{:+.3f}%')}|{blank(c['vol_1m_pct'], '{:.3f}%')}|"
+                        f"{blank(c['chg_15m_pct'], '{:+.3f}%')}|{blank(c['chg_60m_pct'], '{:+.3f}%')}|"
+                        f"{blank(c['stat_prob'] and c['stat_prob'] * 100, '{:.0f}%')}")
     prompt = PROMPT.format(now=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), n=n,
                            fast="\n".join(fast), sports="\n".join(sports))
     if key.startswith("sk-ant-"):
@@ -323,7 +325,7 @@ def build_picks(result, candidates):
         fair_yes = min(max(f(p.get("fair_yes_prob")), 0.0), 1.0)
         price = c["yes_ask"] if side == "yes" else c["no_ask"]
         fair = fair_yes if side == "yes" else 1 - fair_yes
-        if price <= 0 or price >= 1:
+        if price <= 0 or price >= 1 or fair <= price:  # only post picks the AI thinks are underpriced
             continue
         picks.append({**c, "side": side, "price": price, "fair": fair, "edge": fair - price,
                       "confidence": str(p.get("confidence") or "?").lower(),
@@ -364,8 +366,8 @@ def describe(p):
     now_line = ""
     if not p["sports"] and p.get("price_now"):
         where = "above" if p["price_now"] >= p["target"] else "below"
-        now_line = (f"**Right now:** {p['asset']} is at {p['price_now']:,.6g}, {abs(p['pct_vs_target']):.3f}% {where} "
-                    f"the {p['target']:,.6g} target, with ~{p['minutes_left']:.0f} min left in the window.")
+        now_line = (f"**Right now:** {p['asset']} is at ${p['price_now']:,.6g}, {abs(p['pct_vs_target']):.2f}% {where} "
+                    f"the ${p['target']:,.6g} target, with ~{p['minutes_left']:.0f} min left in the window.")
     return "\n\n".join(x for x in [
         f"**The bet:** Buy **{p['side'].upper()}** on *{p['title']}*" + ("" if p["sports"] else f" ({p['outcome']})"),
         now_line,
