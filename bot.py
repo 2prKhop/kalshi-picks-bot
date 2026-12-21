@@ -394,9 +394,11 @@ def post_discord(webhook, picks, summary, model, dry_run):
                    f"{summary}\n-# Model: {model}. Not financial advice.",
         "embeds": embeds,
     }
-    if dry_run or not webhook:
+    if dry_run:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return
+    if not webhook:
+        sys.exit("Set DISCORD_WEBHOOK_URL (or use --dry-run)")
     r = HTTP.post(webhook, json=payload, timeout=30)
     r.raise_for_status()
     print(f"posted {len(embeds)} picks to Discord")
