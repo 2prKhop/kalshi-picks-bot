@@ -1,6 +1,7 @@
 """Kalshi AI picks bot: scans crypto & commodities markets, asks an LLM for picks, posts them to Discord."""
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -11,19 +12,21 @@ import requests
 
 KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
 
-# series ticker -> (asset label, Yahoo Finance symbol for the underlying)
+# series ticker -> (asset label, Yahoo Finance symbol, Yahoo price tracks the settlement source closely)
+# Commodity series settle on Pyth/ICE prices that can sit far from Yahoo futures quotes, so for those the
+# price level is taken from the Kalshi strike ladder itself and Yahoo only supplies volatility and trend.
 SERIES = {
-    "KXBTCD": ("Bitcoin", "BTC-USD"),
-    "KXETHD": ("Ethereum", "ETH-USD"),
-    "KXSOLD": ("Solana", "SOL-USD"),
-    "KXXRPD": ("XRP", "XRP-USD"),
-    "KXDOGED": ("Dogecoin", "DOGE-USD"),
-    "KXGOLDD": ("Gold", "GC=F"),
-    "KXSILVERD": ("Silver", "SI=F"),
-    "KXWTI": ("WTI crude oil", "CL=F"),
-    "KXBRENTD": ("Brent crude oil", "BZ=F"),
-    "KXNATGASD": ("Natural gas", "NG=F"),
-    "KXCOPPERD": ("Copper", "HG=F"),
+    "KXBTCD": ("Bitcoin", "BTC-USD", True),
+    "KXETHD": ("Ethereum", "ETH-USD", True),
+    "KXSOLD": ("Solana", "SOL-USD", True),
+    "KXXRPD": ("XRP", "XRP-USD", True),
+    "KXDOGED": ("Dogecoin", "DOGE-USD", True),
+    "KXGOLDD": ("Gold", "GC=F", False),
+    "KXSILVERD": ("Silver", "SI=F", False),
+    "KXWTI": ("WTI crude oil", "CL=F", False),
+    "KXBRENTD": ("Brent crude oil", "BZ=F", False),
+    "KXNATGASD": ("Natural gas", "NG=F", False),
+    "KXCOPPERD": ("Copper", "HG=F", False),
 }
 
 HTTP = requests.Session()
@@ -53,6 +56,16 @@ def f(x):
         return 0.0
 
 
+def implied_median(markets):
+    """Strike where the 'above' ladder crosses 50% YES — the market's own estimate of the settlement price."""
+    pts = sorted((m["floor_strike"], (f(m.get("yes_bid_dollars")) + f(m.get("yes_ask_dollars"))) / 2)
+                 for m in markets if m.get("strike_type") == "greater" and m.get("floor_strike"))
+    for (k1, p1), (k2, p2) in zip(pts, pts[1:]):
+        if p1 >= 0.5 >= p2 and p1 != p2:
+            return round(k1 + (p1 - 0.5) / (p1 - p2) * (k2 - k1), 6)
+    return None
+
+
 def fetch_candidates(series, horizon_h, min_volume, per_event):
     now = time.time()
     out = []
@@ -64,7 +77,7 @@ def fetch_candidates(series, horizon_h, min_volume, per_event):
             close = datetime.fromisoformat(m["close_time"].replace("Z", "+00:00")).timestamp()
             hours_left = (close - now) / 3600
             yes_bid, yes_ask = f(m.get("yes_bid_dollars")), f(m.get("yes_ask_dollars"))
-            if not (0.25 <= hours_left <= horizon_h):
+            if not (0.5 <= hours_left <= horizon_h):
                 continue
             if yes_ask <= 0 or yes_ask >= 1 or f(m.get("volume_24h_fp")) < min_volume:
                 continue
@@ -76,12 +89,14 @@ def fetch_candidates(series, horizon_h, min_volume, per_event):
         # keep only the soonest-closing event in each series, most liquid strikes first
         soonest = min(c for c, _, _ in markets)
         event = [x for x in markets if x[0] == soonest]
+        implied = implied_median([m for _, m, _ in event])
         event.sort(key=lambda x: -f(x[1].get("volume_24h_fp")))
         for _, m, hours_left in event[:per_event]:
             out.append({
                 "ticker": m["ticker"],
                 "series": s,
-                "asset": SERIES.get(s, (s, None))[0],
+                "asset": SERIES.get(s, (s,))[0],
+                "implied_median": implied,
                 "title": m.get("title"),
                 "outcome": m.get("yes_sub_title") or m.get("subtitle"),
                 "hours_to_close": round(hours_left, 1),
@@ -91,7 +106,9 @@ def fetch_candidates(series, horizon_h, min_volume, per_event):
                 "no_ask": f(m.get("no_ask_dollars")),
                 "last_price": f(m.get("last_price_dollars")),
                 "volume_24h": int(f(m.get("volume_24h_fp"))),
-                "rules": (m.get("rules_primary") or "")[:300],
+                "strike_type": m.get("strike_type"),
+                "floor": m.get("floor_strike"),
+                "cap": m.get("cap_strike"),
             })
     return out
 
@@ -99,7 +116,7 @@ def fetch_candidates(series, horizon_h, min_volume, per_event):
 def fetch_underlyings(series):
     out = {}
     for s in series:
-        label, sym = SERIES.get(s, (s, None))
+        label, sym, proxy_ok = SERIES.get(s, (s, None, False))
         if not sym or label in out:
             continue
         try:
@@ -111,8 +128,11 @@ def fetch_underlyings(series):
             def chg(n):
                 return round((price / closes[-n] - 1) * 100, 2) if len(closes) >= n else None
 
+            rets = [math.log(b / a) for a, b in zip(closes, closes[1:]) if a and b]
+            mean = sum(rets) / len(rets)
+            vol_1h = math.sqrt(sum((r - mean) ** 2 for r in rets) / (len(rets) - 1))
             out[label] = {
-                "symbol": sym, "price": price,
+                "symbol": sym, "price": price, "tracks_settlement": proxy_ok, "vol_1h_pct": round(vol_1h * 100, 3),
                 "chg_1h_pct": chg(2), "chg_24h_pct": chg(25), "chg_5d_pct": chg(len(closes)),
                 "high_5d": round(max(closes), 4), "low_5d": round(min(closes), 4),
             }
@@ -124,22 +144,47 @@ def fetch_underlyings(series):
 # key prefix -> (OpenAI-compatible base URL, default model); "" is the OpenAI fallback
 OPENAI_COMPATIBLE = {
     "AIza": ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
-    "gsk_": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+    "gsk_": ("https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
     "sk-or-": ("https://openrouter.ai/api/v1", "deepseek/deepseek-chat-v3-0324:free"),
     "": ("https://api.openai.com/v1", "gpt-4.1"),
 }
+
+def stat_prob(c, und):
+    """Driftless lognormal P(YES) from the underlying's realized hourly volatility."""
+    u = und.get(c["asset"])
+    if not u or not u.get("vol_1h_pct"):
+        return None
+    ref = u["price"] if u.get("tracks_settlement") else c.get("implied_median")
+    if not ref:
+        return None
+    sd = u["vol_1h_pct"] / 100 * math.sqrt(max(c["hours_to_close"], 0.05))
+    above = lambda k: 0.5 * math.erfc(-math.log(ref / k) / (sd * math.sqrt(2)))  # noqa: E731
+    lo, hi, t = c.get("floor"), c.get("cap"), c.get("strike_type")
+    if t == "greater" and lo:
+        return above(lo)
+    if t == "less" and hi:
+        return 1 - above(hi)
+    if t == "between" and lo and hi:
+        return above(lo) - above(hi)
+    return None
+
 
 PROMPT = """You are a disciplined prediction-market analyst. Current UTC time: {now}.
 
 Below are open Kalshi binary markets on crypto and commodities (prices in dollars per $1 contract),
 plus recent prices of the underlying assets. Pick the {n} best trades where you believe the market
 price is wrong. For each, choose YES or NO, and estimate the true probability of YES.
-Prefer picks with a clear edge after the spread; it's fine to return fewer than {n} if edges are thin.
+For assets with tracks_settlement=false the Yahoo price is a futures proxy that may differ from the
+settlement source, so use its % changes and volatility, not its level; implied_median is the price level the
+Kalshi strike ladder implies. stat_prob_yes is a driftless lognormal estimate from the asset's recent realized volatility (vol_1h_pct);
+treat it as a baseline and deviate only with a concrete reason (momentum, mean reversion, settlement source
+or timing). Markets are efficient: only pick when the edge clearly beats the spread, and return fewer than
+{n} picks if edges are thin.
 
 UNDERLYING PRICES:
 {underlyings}
 
-MARKETS:
+MARKETS (NO price = 1 - YES price):
 {markets}
 
 Respond with ONLY a JSON object of the form:
@@ -148,14 +193,28 @@ Respond with ONLY a JSON object of the form:
   "summary": "one-sentence market overview"}}"""
 
 
-def ask_llm(candidates, underlyings, n):
+def ask_llm(candidates, underlyings, n, attempts=3):
+    for i in range(attempts):
+        try:
+            return _ask_llm(candidates, underlyings, n)
+        except (json.JSONDecodeError, KeyError, IndexError) as e:
+            print(f"warn: unparseable AI response ({e}); retrying", file=sys.stderr)
+            time.sleep(10)
+    sys.exit("AI returned unparseable output")
+
+
+def _ask_llm(candidates, underlyings, n):
     key = env("AI_API_KEY") or env("OPENAI_API_KEY") or env("ANTHROPIC_API_KEY")
     if not key:
         sys.exit("Set AI_API_KEY (Gemini, Groq, OpenRouter, OpenAI or Anthropic key)")
-    compact = [{k: v for k, v in c.items() if k not in ("series", "rules")} for c in candidates]
+    rows = ["ticker|asset|yes_outcome|hours_to_close|yes_bid|yes_ask|last|vol_24h|implied_median|stat_prob_yes"]
+    for c in candidates:
+        sp = stat_prob(c, underlyings)
+        rows.append(f"{c['ticker']}|{c['asset']}|{c['outcome']}|{c['hours_to_close']}|{c['yes_bid']:.2f}|"
+                    f"{c['yes_ask']:.2f}|{c['last_price']:.2f}|{c['volume_24h']}|{c['implied_median'] or ''}|{'' if sp is None else f'{sp:.2f}'}")
     prompt = PROMPT.format(
         now=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), n=n,
-        underlyings=json.dumps(underlyings, indent=1), markets=json.dumps(compact, indent=1),
+        underlyings=json.dumps(underlyings, separators=(",", ":")), markets="\n".join(rows),
     )
     if key.startswith("sk-ant-"):
         model = env("AI_MODEL", "claude-sonnet-4-5")
@@ -167,10 +226,17 @@ def ask_llm(candidates, underlyings, n):
     else:
         base, default_model = OPENAI_COMPATIBLE[next(p for p in OPENAI_COMPATIBLE if key.startswith(p))]
         model = env("AI_MODEL", default_model)
-        r = HTTP.post(f"{env('AI_BASE_URL', base)}/chat/completions", timeout=180, headers={
-            "Authorization": f"Bearer {key}",
-        }, json={"model": model, "response_format": {"type": "json_object"},
-                 "messages": [{"role": "user", "content": prompt}]})
+        body = {"model": model, "response_format": {"type": "json_object"},
+                "messages": [{"role": "user", "content": prompt}]}
+        for attempt in range(4):
+            r = HTTP.post(f"{env('AI_BASE_URL', base)}/chat/completions", timeout=180,
+                          headers={"Authorization": f"Bearer {key}"}, json=body)
+            if r.status_code == 429:  # free tiers have tight per-minute limits
+                time.sleep(min(float(r.headers.get("retry-after") or 15), 60) + 1)
+            elif r.status_code == 400 and "response_format" in body:  # model produced invalid JSON
+                body.pop("response_format")
+            else:
+                break
         if not r.ok:
             sys.exit(f"AI request failed ({r.status_code}): {r.text[:500]}")
         text = r.json()["choices"][0]["message"]["content"]
@@ -252,7 +318,7 @@ def main():
     ap.add_argument("--horizon", type=float, default=float(env("HORIZON_HOURS", 30)), help="max hours until close")
     ap.add_argument("--min-volume", type=float, default=float(env("MIN_VOLUME_24H", 50)))
     ap.add_argument("--min-edge", type=float, default=float(env("MIN_EDGE", 0.03)), help="min edge in dollars")
-    ap.add_argument("--per-event", type=int, default=int(env("STRIKES_PER_EVENT", 8)))
+    ap.add_argument("--per-event", type=int, default=int(env("STRIKES_PER_EVENT", 5)))
     ap.add_argument("--loop", type=float, default=float(env("INTERVAL_MINUTES", 0)), help="repeat every N minutes")
     ap.add_argument("--dry-run", action="store_true", help="print the Discord payload instead of posting")
     args = ap.parse_args()
