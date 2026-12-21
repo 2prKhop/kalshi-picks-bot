@@ -121,6 +121,14 @@ def fetch_underlyings(series):
     return out
 
 
+# key prefix -> (OpenAI-compatible base URL, default model); "" is the OpenAI fallback
+OPENAI_COMPATIBLE = {
+    "AIza": ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
+    "gsk_": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+    "sk-or-": ("https://openrouter.ai/api/v1", "deepseek/deepseek-chat-v3-0324:free"),
+    "": ("https://api.openai.com/v1", "gpt-4.1"),
+}
+
 PROMPT = """You are a disciplined prediction-market analyst. Current UTC time: {now}.
 
 Below are open Kalshi binary markets on crypto and commodities (prices in dollars per $1 contract),
@@ -143,7 +151,7 @@ Respond with ONLY a JSON object of the form:
 def ask_llm(candidates, underlyings, n):
     key = env("AI_API_KEY") or env("OPENAI_API_KEY") or env("ANTHROPIC_API_KEY")
     if not key:
-        sys.exit("Set AI_API_KEY (OpenAI or Anthropic key)")
+        sys.exit("Set AI_API_KEY (Gemini, Groq, OpenRouter, OpenAI or Anthropic key)")
     compact = [{k: v for k, v in c.items() if k not in ("series", "rules")} for c in candidates]
     prompt = PROMPT.format(
         now=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), n=n,
@@ -157,12 +165,14 @@ def ask_llm(candidates, underlyings, n):
         r.raise_for_status()
         text = "".join(b.get("text", "") for b in r.json()["content"])
     else:
-        model = env("AI_MODEL", "gpt-4.1")
-        r = HTTP.post("https://api.openai.com/v1/chat/completions", timeout=180, headers={
+        base, default_model = OPENAI_COMPATIBLE[next(p for p in OPENAI_COMPATIBLE if key.startswith(p))]
+        model = env("AI_MODEL", default_model)
+        r = HTTP.post(f"{env('AI_BASE_URL', base)}/chat/completions", timeout=180, headers={
             "Authorization": f"Bearer {key}",
         }, json={"model": model, "response_format": {"type": "json_object"},
                  "messages": [{"role": "user", "content": prompt}]})
-        r.raise_for_status()
+        if not r.ok:
+            sys.exit(f"AI request failed ({r.status_code}): {r.text[:500]}")
         text = r.json()["choices"][0]["message"]["content"]
     m = re.search(r"\{.*\}", text, re.S)
     return json.loads(m.group(0) if m else text), model
