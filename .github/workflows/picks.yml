@@ -1,17 +1,28 @@
 name: Kalshi AI picks
 on:
   schedule:
-    - cron: "0 13,20 * * *"  # 8am & 3pm ET (EST)
+    - cron: "7 * * * *"  # every hour (a few minutes past, when GitHub's scheduler is less busy)
   workflow_dispatch:
+concurrency:
+  group: picks
+  cancel-in-progress: false
 jobs:
   picks:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
       - run: pip install -r requirements.txt
+      # remembers which markets were already posted so every hour brings new picks
+      - uses: actions/cache@v4
+        with:
+          path: state.json
+          key: picks-state-${{ github.run_id }}
+          restore-keys: picks-state-
       - run: python bot.py
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
