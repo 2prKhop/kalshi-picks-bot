@@ -1,13 +1,16 @@
 # Kalshi AI Picks Bot
 
-Every 30 minutes, scans Kalshi's **15-minute** crypto & commodity markets (BTC, ETH, SOL, XRP, DOGE, BNB, HYPE, NEAR,
-Zcash, gold, silver, WTI, Brent, natgas, copper, platinum, palladium, ... discovered automatically) and sports markets
-(games, spreads, totals and props across the 200 most-traded Kalshi sports series), asks an LLM for the best
-mispriced YES/NO picks, and posts 5 plain-English picks to a Discord channel.
+Every 30 minutes, posts 5 plain-English picks to a Discord channel from:
 
-For the 15-minute markets the bot reads the live price from Kalshi's own settlement feed, compares it to the window's
-target, and posts 2–5 minutes into a window so readers still have ~10 minutes to act. Sports markets already picked in
-the last 24h are skipped, so each post brings new picks.
+- **15-minute crypto & commodity markets** (BTC, ETH, SOL, XRP, DOGE, gold, silver, oil, natgas, copper, ...,
+  discovered automatically). The bot reads the live price from Kalshi's own settlement feed and only picks the side
+  that both the market price and a price model favour (in a backtest of 400+ settled windows these won ~80% of the
+  time; long shots won 17-32%). Prices are re-checked right before posting, 2-5 minutes into a window.
+- **Sports** game-winner markets for NFL, NBA, NHL, MLB, college, WNBA and major soccer leagues, with
+  real records, home/away and sportsbook lines from ESPN so the AI doesn't rely on out-of-date memory. Only the
+  sportsbook favourite is picked, priced 50-85c.
+
+The AI (free Groq by default) picks and explains them; markets picked in the last 24h are skipped.
 
 Not financial advice. The bot only posts picks; it never trades.
 

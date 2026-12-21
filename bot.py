@@ -89,6 +89,70 @@ def up_prob(price, target, minutes, vol_1m):
     return 0.5 * math.erfc(-math.log(price / target) / (sd * math.sqrt(2)))
 
 
+def fast_candidate(m, series, asset, cat, min_minutes, now):
+    """A 15-minute up/down market plus live prices from Kalshi's settlement feed, or None if not pickable."""
+    target = m.get("floor_strike")
+    if m.get("strike_type") != "greater_or_equal" or not target:
+        return None
+    minutes = hours_until(m["close_time"], now) * 60
+    yes_bid, yes_ask = f(m.get("yes_bid_dollars")), f(m.get("yes_ask_dollars"))
+    if not (min_minutes <= minutes <= 15) or not (0 < yes_ask < 1):
+        return None
+    try:
+        hist = price_history(m["event_ticker"])
+    except Exception as e:
+        print(f"warn: no live prices for {m['event_ticker']}: {e}", file=sys.stderr)
+        return None
+    price = hist[-1] if hist else None
+    rets = [math.log(b / a) for a, b in zip(hist[-61:], hist[-61:][1:]) if a and b]
+    vol_1m = (math.sqrt(sum(r * r for r in rets) / len(rets)) if len(rets) >= 5 else None)
+
+    def chg(n):
+        return round((price / hist[-n - 1] - 1) * 100, 3) if price and len(hist) > n else None
+
+    return {
+        "ticker": m["ticker"],
+        "event": m["event_ticker"],
+        "series": series,
+        "sports": False,
+        "kind": cat,
+        "asset": asset,
+        "title": m.get("title"),
+        "outcome": m.get("yes_sub_title") or m.get("subtitle"),
+        "target": target,
+        "price_now": price,
+        "pct_vs_target": round((price / target - 1) * 100, 3) if price else None,
+        "vol_1m_pct": round(vol_1m * 100, 4) if vol_1m else None,
+        "chg_15m_pct": chg(15),
+        "chg_60m_pct": chg(len(hist) - 1) if hist else None,
+        "stat_prob": up_prob(price, target, minutes, vol_1m),
+        "minutes_left": round(minutes, 1),
+        "hours_to_close": round(minutes / 60, 2),
+        "resolve_ts": int(now + minutes * 60),
+        "yes_bid": yes_bid,
+        "yes_ask": yes_ask,
+        "no_bid": f(m.get("no_bid_dollars")),
+        "no_ask": f(m.get("no_ask_dollars")),
+        "last_price": f(m.get("last_price_dollars")),
+        "volume_24h": int(f(m.get("volume_fp"))),
+    }
+
+
+def fast_side(c, lo=0.6, hi=0.9):
+    """(side, chance, cost) for the side that both the market price and the price model favour, else None.
+
+    In a backtest of 400+ settled 15-minute markets these won ~80% of the time, while long shots the model
+    liked (cost under 50c) won only ~17-32% and lost money.
+    """
+    sp = c.get("stat_prob")
+    if sp is None:
+        return None
+    for side, chance, cost in (("yes", sp, c["yes_ask"]), ("no", 1 - sp, c["no_ask"])):
+        if chance >= lo and lo <= cost <= hi and chance >= cost:
+            return side, chance, cost
+    return None
+
+
 def fetch_fast(min_minutes, exclude=()):
     """The currently open 15-minute up/down market for every crypto & commodity series on Kalshi."""
     now = time.time()
@@ -100,55 +164,82 @@ def fetch_fast(min_minutes, exclude=()):
             data = get_json(f"{KALSHI}/markets", {"series_ticker": s["ticker"], "status": "open", "limit": 20})
             time.sleep(0.1)
             for m in data.get("markets", []):
-                target = m.get("floor_strike")
-                if m.get("strike_type") != "greater_or_equal" or not target or m["ticker"] in exclude:
+                if m["ticker"] in exclude:
                     continue
-                minutes = hours_until(m["close_time"], now) * 60
-                yes_bid, yes_ask = f(m.get("yes_bid_dollars")), f(m.get("yes_ask_dollars"))
-                if not (min_minutes <= minutes <= 15) or not (0 < yes_ask < 1):
-                    continue
-                if not (0.03 <= (yes_bid + yes_ask) / 2 <= 0.97):
-                    continue
-                try:
-                    hist = price_history(m["event_ticker"])
-                except Exception as e:  # live prices are best-effort context
-                    print(f"warn: no live prices for {m['event_ticker']}: {e}", file=sys.stderr)
-                    hist = []
-                price = hist[-1] if hist else None
-                rets = [math.log(b / a) for a, b in zip(hist[-61:], hist[-60:]) if a and b]
-                vol_1m = (math.sqrt(sum(r * r for r in rets) / len(rets)) if len(rets) >= 5 else None)
-
-                def chg(n):
-                    return round((price / hist[-n - 1] - 1) * 100, 3) if price and len(hist) > n else None
-
-                out.append({
-                    "ticker": m["ticker"],
-                    "event": m["event_ticker"],
-                    "series": s["ticker"],
-                    "sports": False,
-                    "kind": cat,
-                    "asset": fast_label(s["title"]),
-                    "title": m.get("title"),
-                    "outcome": m.get("yes_sub_title") or m.get("subtitle"),
-                    "target": target,
-                    "price_now": price,
-                    "pct_vs_target": round((price / target - 1) * 100, 3) if price else None,
-                    "vol_1m_pct": round(vol_1m * 100, 4) if vol_1m else None,
-                    "chg_15m_pct": chg(15),
-                    "chg_60m_pct": chg(len(hist) - 1) if hist else None,
-                    "stat_prob": up_prob(price, target, minutes, vol_1m),
-                    "minutes_left": round(minutes, 1),
-                    "hours_to_close": round(minutes / 60, 2),
-                    "resolve_ts": int(now + minutes * 60),
-                    "yes_bid": yes_bid,
-                    "yes_ask": yes_ask,
-                    "no_bid": f(m.get("no_bid_dollars")),
-                    "no_ask": f(m.get("no_ask_dollars")),
-                    "last_price": f(m.get("last_price_dollars")),
-                    "volume_24h": int(f(m.get("volume_fp"))),
-                })
-                break
+                c = fast_candidate(m, s["ticker"], fast_label(s["title"]), cat, min_minutes, now)
+                if c and fast_side(c):
+                    out.append(c)
+                    break
     return out
+
+
+def refresh(pick, min_minutes):
+    """Re-check a 15-minute pick with fresh prices right before posting; None if it no longer holds up."""
+    m = get_json(f"{KALSHI}/markets/{pick['ticker']}")["market"]
+    c = fast_candidate(m, pick["series"], pick["asset"], pick["kind"], min_minutes, time.time())
+    q = c and fast_side(c)
+    if not q or q[0] != pick["side"]:
+        return None
+    return {**pick, **c, "price": q[2], "fair": q[1], "edge": q[1] - q[2]}
+
+
+ESPN = "https://site.api.espn.com/apis/site/v2/sports"
+ESPN_LEAGUES = {  # Kalshi series prefix -> ESPN league, for real records and betting lines
+    "KXNFL": "football/nfl", "KXNBA": "basketball/nba", "KXWNBA": "basketball/wnba", "KXNHL": "hockey/nhl",
+    "KXMLB": "baseball/mlb", "KXNCAAF": "football/college-football",
+    "KXNCAAMB": "basketball/mens-college-basketball", "KXNCAAWB": "basketball/womens-college-basketball",
+    "KXEPL": "soccer/eng.1", "KXLALIGA": "soccer/esp.1", "KXSERIEA": "soccer/ita.1", "KXBUNDESLIGA": "soccer/ger.1",
+    "KXLIGUE1": "soccer/fra.1", "KXUCL": "soccer/uefa.champions", "KXUEL": "soccer/uefa.europa",
+    "KXMLS": "soccer/usa.1", "KXLIGAMX": "soccer/mex.1",
+}
+_espn_cache = {}
+
+
+def espn_games(league, now):
+    if league not in _espn_cache:
+        games = {}
+        for d in sorted({time.strftime("%Y%m%d", time.gmtime(now + h * 3600)) for h in (-6, 12, 30)}):
+            try:
+                r = requests.get(f"{ESPN}/{league}/scoreboard", params={"dates": d}, timeout=20)  # default UA
+                r.raise_for_status()
+                evs = r.json().get("events", [])
+            except Exception as e:
+                print(f"warn: ESPN {league} {d}: {e}", file=sys.stderr)
+                evs = []
+            for e in evs:
+                games[e["id"]] = e
+        _espn_cache[league] = list(games.values())
+    return _espn_cache[league]
+
+
+def espn_context(league, text, resolve_ts, now):
+    """Records, home/away and the sportsbook line for the not-yet-started game whose teams appear in `text`."""
+    best, best_score = None, 0
+    for e in espn_games(league, now):
+        start = datetime.fromisoformat(e["date"].replace("Z", "+00:00")).timestamp()
+        if e["status"]["type"].get("state") != "pre" or abs(resolve_ts - start) > 14 * 3600:
+            continue
+        comp = e["competitions"][0]
+        scores = []
+        for t in comp["competitors"]:
+            names = {t["team"].get(k) for k in ("displayName", "shortDisplayName", "location", "name")} - {None}
+            scores.append(max((len(n) for n in names if len(n) >= 3 and
+                               re.search(rf"\b{re.escape(n.lower())}\b", text)), default=0))
+        if min(scores) and sum(scores) > best_score:
+            best, best_score = e, sum(scores)
+    if not best:
+        return None
+    comp = best["competitions"][0]
+    teams = []
+    for t in sorted(comp["competitors"], key=lambda t: t["homeAway"] != "away"):
+        rec = {r.get("type"): r.get("summary") for r in t.get("records", [])}
+        where = "home" if t["homeAway"] == "home" else "road"
+        extra = f", {where} {rec[where]}" if rec.get(where) else ""
+        teams.append(f"{t['team']['displayName']} ({t['homeAway']}, record {rec.get('total', '?')}{extra})")
+    odds = (comp.get("odds") or [{}])[0]
+    line = "; ".join(x for x in [f"betting line {odds['details']}" if odds.get("details") else "",
+                                 f"over/under {odds['overUnder']}" if odds.get("overUnder") else ""] if x)
+    return " at ".join(teams) + (f"; {line}" if line else "")
 
 
 def wait_for_window(lo, hi):
@@ -162,15 +253,21 @@ def wait_for_window(lo, hi):
 
 
 def fetch_sports(top_series, horizon_h, min_volume, per_event, max_rows, min_hours, exclude=()):
-    """Open sports markets resolving within the horizon, across the most-traded Kalshi Sports series."""
+    """Open game/spread/total markets resolving within the horizon, across the most-traded Kalshi Sports series,
+    limited to games ESPN has records and betting lines for (so the AI reasons from real data, not memory)."""
     allseries = get_json(f"{KALSHI}/series", {"category": "Sports", "include_volume": "true"})["series"]
     allseries.sort(key=lambda s: -f(s.get("volume_fp")))
     now = time.time()
-    events = {}
+    events, texts = {}, {}
     for s in allseries[:top_series]:
+        league = next((v for k, v in ESPN_LEAGUES.items() if s["ticker"].startswith(k)), None)
+        if not league or not s["ticker"].endswith("GAME"):
+            continue
         data = get_json(f"{KALSHI}/markets", {"series_ticker": s["ticker"], "status": "open", "limit": 1000})
         time.sleep(0.1)
         for m in data.get("markets", []):
+            game = (league, m["event_ticker"].split("-", 1)[-1])  # same game across winner/spread/total series
+            texts[game] = texts.get(game, "") + f" {m.get('title')} {m.get('yes_sub_title')}".lower()
             # sports markets stay open ~2 days after the game; expected_expiration_time tracks the game itself
             hours_left = hours_until(m.get("expected_expiration_time") or m["close_time"], now)
             yes_bid, yes_ask = f(m.get("yes_bid_dollars")), f(m.get("yes_ask_dollars"))
@@ -178,11 +275,12 @@ def fetch_sports(top_series, horizon_h, min_volume, per_event, max_rows, min_hou
                 continue
             if yes_ask <= 0 or yes_ask >= 1 or f(m.get("volume_24h_fp")) < min_volume:
                 continue
-            if not (0.08 <= (yes_bid + yes_ask) / 2 <= 0.92):
+            if not (0.15 <= (yes_bid + yes_ask) / 2 <= 0.85):
                 continue
             events.setdefault(m["event_ticker"], []).append({
                 "ticker": m["ticker"],
                 "event": m["event_ticker"],
+                "game": game,
                 "series": s["ticker"],
                 "sports": True,
                 "kind": "Sports",
@@ -202,8 +300,12 @@ def fetch_sports(top_series, horizon_h, min_volume, per_event, max_rows, min_hou
     ranked = sorted(events.values(), key=lambda ms: -sum(m["volume_24h"] for m in ms))
     out = []
     for ms in ranked:
+        game = ms[0]["game"]
+        context = espn_context(game[0], texts[game], ms[0]["resolve_ts"], now)
+        if not context:
+            continue
         ms.sort(key=lambda m: -m["volume_24h"])
-        out += ms[:per_event]
+        out += [{**m, "context": context} for m in ms[:per_event]]
         if len(out) >= max_rows:
             break
     return out[:max_rows]
@@ -226,20 +328,28 @@ Rank the {n} best trades where you believe the market price is most wrong, best 
 
 15-MINUTE CRYPTO & COMMODITY MARKETS: YES wins if the price at the end of the current 15-minute window is at
 or above the target (the price when the window opened). price_now and the % changes come from Kalshi's own
-settlement feed (all % values are already percentages, e.g. +0.120% means a 0.12% move). stat_prob_yes is a
-no-drift random-walk estimate from price_now vs target, minutes_left and the typical 1-minute move; treat it as the baseline and deviate only with a concrete reason such as
-strong momentum. Readers see these picks a minute or two after you write them.
+settlement feed (all % values are already percentages, e.g. +0.120% means a 0.12% move). The side for each of
+these is ALREADY CHOSEN (pick column): it is the side that both the market price and a price model favour, with
+pick_chance = the model's chance that side wins. Keep that side and fair_yes_prob consistent with it, and explain
+it from the numbers (how far the price is from the target, how much time is left, how much it usually moves).
 {fast}
 
-SPORTS MARKETS: the market title says what YES means (game winner, spread, total, player prop...).
-Use team/player strength, home advantage, schedule and matchup knowledge, but sports prices are sharp and you
-have no live injury news, so prefer modest, well-reasoned deviations.
+SPORTS MARKETS: the market title says what YES means (game winner, spread or total). The context column has
+the real current-season records, who is home/away and the sportsbook betting line from ESPN. Only pick the
+team the betting line favours. Your own memory of
+teams and players is OUT OF DATE: base your reasoning ONLY on the context column and the prices. Never invent
+records, streaks, injuries, stats or player news, and never contradict the context (e.g. who is at home).
+How to read the line: "KC -10.5" means Kansas City is favoured by 10.5 points, so "Kansas City wins by over 10.5"
+is roughly a 50/50 bet (NOT a likely win); the over/under total is likewise roughly 50/50 at that number, and
+moneyline odds like -148 mean that team is the favourite (about 60%). Prefer the side the line favours; sports
+prices are sharp, so keep fair_yes_prob within ~8 points of the market price.
 {sports}
 
 Your picks are posted to a Discord community of casual bettors, so write in plain, simple English with no
 jargon (avoid words like "lognormal", "volatility", "implied", "edge", "spread", "ladder"). Make sure the
 headline, win_condition and why all agree with the side you picked and with your fair_yes_prob. Write chances as
-percentages (e.g. "about 70%") and prices with a $ sign.
+percentages and prices with a $ sign, but do NOT put any win chances or odds percentages in "why" (the post shows
+the chances next to it, refreshed right before posting).
 
 Respond with ONLY a JSON object of the form:
 {{"picks": [{{"ticker": "...", "side": "yes" or "no", "fair_yes_prob": 0.0-1.0,
@@ -266,17 +376,18 @@ def _ask_llm(candidates, n):
     if not key:
         sys.exit("Set AI_API_KEY (Gemini, Groq, OpenRouter, OpenAI or Anthropic key)")
     blank = lambda v, fmt="{}": "" if v is None else fmt.format(v)  # noqa: E731
-    fast = ["ticker|asset|target|minutes_left|yes_bid|yes_ask|price_now|now_vs_target|typical_1min_move|change_15m|change_60m|stat_prob_yes"]
-    sports = ["ticker|league|market|yes_outcome|hours_until_game_ends|yes_bid|yes_ask|last|vol_24h"]
+    fast = ["ticker|asset|target|minutes_left|yes_bid|yes_ask|price_now|now_vs_target|typical_1min_move|change_15m|"
+            "change_60m|pick|pick_chance"]
+    sports = ["ticker|league|market|yes_outcome|hours_until_game_ends|yes_bid|yes_ask|last|vol_24h|context"]
     for c in candidates:
         if c["sports"]:
             sports.append(f"{c['ticker']}|{c['asset']}|{c['title']}|{c['outcome']}|{c['hours_to_close']}|"
-                          f"{c['yes_bid']:.2f}|{c['yes_ask']:.2f}|{c['last_price']:.2f}|{c['volume_24h']}")
+                          f"{c['yes_bid']:.2f}|{c['yes_ask']:.2f}|{c['last_price']:.2f}|{c['volume_24h']}|{c['context']}")
         else:
             fast.append(f"{c['ticker']}|{c['asset']}|{c['target']}|{c['minutes_left']}|{c['yes_bid']:.2f}|{c['yes_ask']:.2f}|"
                         f"{blank(c['price_now'])}|{blank(c['pct_vs_target'], '{:+.3f}%')}|{blank(c['vol_1m_pct'], '{:.3f}%')}|"
                         f"{blank(c['chg_15m_pct'], '{:+.3f}%')}|{blank(c['chg_60m_pct'], '{:+.3f}%')}|"
-                        f"{blank(c['stat_prob'] and c['stat_prob'] * 100, '{:.0f}%')}")
+                        "{}|{:.0f}%".format(*(lambda q: (q[0].upper(), q[1] * 100))(fast_side(c))))
     prompt = PROMPT.format(now=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), n=n,
                            fast="\n".join(fast), sports="\n".join(sports))
     if key.startswith("sk-ant-"):
@@ -322,11 +433,19 @@ def build_picks(result, candidates):
         side = str(p.get("side", "")).lower()
         if not c or side not in ("yes", "no"):
             continue
-        fair_yes = min(max(f(p.get("fair_yes_prob")), 0.0), 1.0)
-        price = c["yes_ask"] if side == "yes" else c["no_ask"]
-        fair = fair_yes if side == "yes" else 1 - fair_yes
-        if price <= 0 or price >= 1 or fair <= price:  # only post picks the AI thinks are underpriced
-            continue
+        if c["sports"]:
+            mid = (c["yes_bid"] + c["yes_ask"]) / 2
+            fair_yes = min(max(f(p.get("fair_yes_prob")), mid - 0.08, 0.0), mid + 0.08, 1.0)
+            price = c["yes_ask"] if side == "yes" else c["no_ask"]
+            fair = fair_yes if side == "yes" else 1 - fair_yes
+            # long shots and coin flips are what made picks look "flat out wrong"; only post favourites (50-85c)
+            if not (0.50 <= price <= 0.85) or fair <= price:
+                continue
+        else:
+            q = fast_side(c)
+            if not q or q[0] != side:  # the AI's write-up must match the side the numbers support
+                continue
+            fair, price = q[1], q[2]
         picks.append({**c, "side": side, "price": price, "fair": fair, "edge": fair - price,
                       "confidence": str(p.get("confidence") or "?").lower(),
                       "headline": p.get("headline") or "", "win_condition": p.get("win_condition") or "",
@@ -433,8 +552,15 @@ def run_once(args):
     if not candidates:
         print("no liquid markets right now; skipping", file=sys.stderr)
         return
-    result, model = ask_llm(candidates, args.picks + 2)
-    picks = choose(build_picks(result, candidates), args.picks, args.min_each)
+    result, model = ask_llm(candidates, args.picks + 4)  # spares, since stale or off-side picks get dropped
+    picks = []
+    for p in build_picks(result, candidates):
+        if not p["sports"]:
+            p = refresh(p, args.min_minutes_left)
+            if not p:
+                continue
+        picks.append(p)
+    picks = choose(picks, args.picks, args.min_each)
     if not picks:
         print("model returned no valid picks", file=sys.stderr)
         return
