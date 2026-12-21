@@ -664,8 +664,10 @@ def main():
     ap.add_argument("--repeat-hours", type=float, default=float(env("REPEAT_COOLDOWN_HOURS", 24)),
                     help="don't re-post a market picked within this many hours")
     ap.add_argument("--loop", type=float, default=float(env("INTERVAL_MINUTES", 0)), help="repeat every N minutes")
+    ap.add_argument("--for-minutes", type=float, default=0, help="with --loop, stop after about this many minutes")
     ap.add_argument("--dry-run", action="store_true", help="print the Discord payload instead of posting")
     args = ap.parse_args()
+    deadline = time.time() + args.for_minutes * 60 if args.for_minutes else math.inf
     while True:
         try:
             run_once(args)
@@ -675,7 +677,11 @@ def main():
             print(f"error: {e}", file=sys.stderr)
         if not args.loop:
             break
-        time.sleep(args.loop * 60)
+        period = args.loop * 60
+        nxt = time.time() - time.time() % period + period  # next window start, so each window gets one post
+        if nxt + (args.window_start + 2) * 60 > deadline:
+            break
+        time.sleep(max(0, nxt - time.time()))
 
 
 if __name__ == "__main__":

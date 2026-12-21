@@ -1,15 +1,23 @@
 name: Kalshi AI picks
+# One run posts every 15 minutes for ~5.5 hours, then starts the next run itself (GitHub's own scheduler is unreliable).
 on:
   schedule:
-    - cron: "2,17,32,47 * * * *"  # every 15 minutes; the bot lines its post up with a fresh 15-minute window
+    - cron: "23 * * * *"  # backup: restarts the chain if it ever stops (extra runs just queue behind the active one)
   workflow_dispatch:
+    inputs:
+      minutes:
+        description: How long this run keeps posting before starting the next one
+        default: "330"
+permissions:
+  actions: write
+  contents: read
 concurrency:
   group: picks
   cancel-in-progress: false
 jobs:
   picks:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -17,13 +25,19 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt
-      # remembers which markets were already posted so picks don't repeat
+      # remembers which markets were already posted and the win/loss record
       - uses: actions/cache@v4
         with:
           path: state.json
           key: picks-state-${{ github.run_id }}
           restore-keys: picks-state-
-      - run: python bot.py
+      - run: python bot.py --loop 15 --for-minutes ${{ inputs.minutes || 330 }}
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
+      - name: Start the next run
+        if: always()
+        run: gh workflow run picks.yml --ref main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

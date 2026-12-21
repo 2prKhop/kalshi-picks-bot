@@ -46,6 +46,6 @@ python bot.py --loop 15          # post every 15 minutes
 
 ## Scheduled runs (GitHub Actions)
 
-`.github/workflows/picks.yml` starts every 15 minutes, lines up with a 15-minute window (sports join at :00), and caches `state.json` between runs so picks don't repeat.
+`.github/workflows/picks.yml` runs the bot in a loop that posts once per 15-minute window (sports join at :00) for about 5.5 hours, then starts the next run itself, because GitHub's cron scheduler is unreliable. An hourly cron restarts the chain if it ever stops. To stop the bot, disable the workflow on the Actions tab. `state.json` (posted markets and the win/loss record) is cached between runs.
 On Groq's free tier it uses `openai/gpt-oss-120b` and falls back to `openai/gpt-oss-20b` if the daily quota runs out. Add repo secrets `DISCORD_WEBHOOK_URL` and `AI_API_KEY`
 (Settings → Secrets and variables → Actions). Trigger manually from the Actions tab.
