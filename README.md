@@ -1,12 +1,12 @@
 # Kalshi AI Picks Bot
 
-Every 30 minutes, posts 5 plain-English picks to a Discord channel from:
+Every 15 minutes, posts up to 5 plain-English picks to a Discord channel from:
 
 - **15-minute crypto & commodity markets** (BTC, ETH, SOL, XRP, DOGE, gold, silver, oil, natgas, copper, ...,
   discovered automatically). The bot reads the live price from Kalshi's own settlement feed and only picks the side
   that both the market price and a price model favour (in a backtest of 400+ settled windows these won ~80% of the
   time; long shots won 17-32%). Prices are re-checked right before posting, 2-5 minutes into a window.
-- **Sports** game-winner markets for NFL, NBA, NHL, MLB, college, WNBA and major soccer leagues, with
+- **Sports** (in the post on the hour) game-winner markets for NFL, NBA, NHL, MLB, college, WNBA and major soccer leagues, with
   real records, home/away and sportsbook lines from ESPN so the AI doesn't rely on out-of-date memory. Only the
   sportsbook favourite is picked, priced 50-85c.
 
@@ -22,7 +22,7 @@ export DISCORD_WEBHOOK_URL=...   # Discord channel → Edit → Integrations →
 export AI_API_KEY=...            # Gemini (AIza…, free), Groq (gsk_…, free), OpenRouter, OpenAI or Anthropic
 python bot.py --dry-run          # print the Discord message instead of posting
 python bot.py                    # post once
-python bot.py --loop 30          # post every 30 minutes
+python bot.py --loop 15          # post every 15 minutes
 ```
 
 ## Options (flag / env var)
@@ -31,7 +31,7 @@ python bot.py --loop 30          # post every 30 minutes
 |---|---|---|---|
 | `--picks` | `NUM_PICKS` | 5 | Picks per post |
 | `--window-start` | `WINDOW_START_MIN` | 2 | Post no earlier than N min into a 15-minute window |
-| `--window-end` | `WINDOW_END_MIN` | 5 | If later than N min into a window, wait for the next one |
+| `--window-end` | `WINDOW_END_MIN` | 8 | If later than N min into a window, wait for the next one |
 | `--min-minutes-left` | `MIN_MINUTES_LEFT` | 4 | Skip 15-minute markets with less time left |
 | `--no-wait` | | | Post immediately instead of lining up with a window |
 | `--sports-series` | `SPORTS_SERIES` | 200 | Most-traded sports series to scan (0 = no sports) |
@@ -46,6 +46,6 @@ python bot.py --loop 30          # post every 30 minutes
 
 ## Scheduled runs (GitHub Actions)
 
-`.github/workflows/picks.yml` starts every 30 minutes (at :10 and :40), lines up with the next 15-minute window, and caches `state.json` between runs so picks don't repeat.
+`.github/workflows/picks.yml` starts every 15 minutes, lines up with a 15-minute window (sports join at :00), and caches `state.json` between runs so picks don't repeat.
 On Groq's free tier it uses `openai/gpt-oss-120b` and falls back to `openai/gpt-oss-20b` if the daily quota runs out. Add repo secrets `DISCORD_WEBHOOK_URL` and `AI_API_KEY`
 (Settings → Secrets and variables → Actions). Trigger manually from the Actions tab.

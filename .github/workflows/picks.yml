@@ -1,7 +1,7 @@
 name: Kalshi AI picks
 on:
   schedule:
-    - cron: "10,40 * * * *"  # every 30 minutes; the bot then lines its post up with a fresh 15-minute window
+    - cron: "2,17,32,47 * * * *"  # every 15 minutes; the bot lines its post up with a fresh 15-minute window
   workflow_dispatch:
 concurrency:
   group: picks
@@ -9,7 +9,7 @@ concurrency:
 jobs:
   picks:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -17,7 +17,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt
-      # remembers which markets were already posted so every hour brings new picks
+      # remembers which markets were already posted so picks don't repeat
       - uses: actions/cache@v4
         with:
           path: state.json

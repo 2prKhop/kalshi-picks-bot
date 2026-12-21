@@ -242,14 +242,19 @@ def espn_context(league, text, resolve_ts, now):
     return " at ".join(teams) + (f"; {line}" if line else "")
 
 
-def wait_for_window(lo, hi):
-    """Post a few minutes into a 15-minute window so readers still have most of it left to act."""
-    into = (time.time() % WINDOW_S) / 60
-    if lo <= into <= hi:
-        return
-    delay = (lo - into) * 60 if into < lo else (15 - into + lo) * 60
-    print(f"waiting {delay / 60:.1f} min for the next 15-minute window", file=sys.stderr)
-    time.sleep(delay)
+def target_window(hi, now=None):
+    """Start time of the 15-minute window this run posts in: the current one if we're at most `hi` minutes in."""
+    now = time.time() if now is None else now
+    start = now - now % WINDOW_S
+    return start if (now - start) / 60 <= hi else start + WINDOW_S
+
+
+def wait_for_window(start, lo):
+    """Post a few minutes into the window so readers have seen it open and still have most of it left."""
+    delay = start + lo * 60 - time.time()
+    if delay > 0:
+        print(f"waiting {delay / 60:.1f} min for the 15-minute window", file=sys.stderr)
+        time.sleep(delay)
 
 
 def fetch_sports(top_series, horizon_h, min_volume, per_event, max_rows, min_hours, exclude=()):
@@ -365,10 +370,10 @@ def ask_llm(candidates, n, attempts=3):
     for i in range(attempts):
         try:
             return _ask_llm(candidates, n)
-        except (json.JSONDecodeError, KeyError, IndexError) as e:
+        except (json.JSONDecodeError, KeyError, IndexError, requests.RequestException) as e:
             print(f"warn: unparseable AI response ({e}); retrying", file=sys.stderr)
             time.sleep(10)
-    sys.exit("AI returned unparseable output")
+    raise RuntimeError("AI returned unparseable output")
 
 
 def _ask_llm(candidates, n):
@@ -419,10 +424,31 @@ def _ask_llm(candidates, n):
             else:
                 break
         if not r.ok:
-            sys.exit(f"AI request failed ({r.status_code}): {r.text[:500]}")
+            raise RuntimeError(f"AI request failed ({r.status_code}): {r.text[:300]}")
         text = r.json()["choices"][0]["message"]["content"]
     m = re.search(r"\{.*\}", text, re.S)
     return json.loads(m.group(0) if m else text), model
+
+
+def plain_picks(candidates):
+    """Write-ups straight from the numbers, used when the free AI quota is used up (the side is rule-based anyway)."""
+    picks = []
+    for c in candidates:
+        q = None if c["sports"] else fast_side(c)
+        if not q:
+            continue
+        up = q[0] == "yes"
+        rel = "at or above" if up else "below"
+        where = "above" if c["pct_vs_target"] >= 0 else "below"
+        picks.append({"ticker": c["ticker"], "side": q[0], "fair_yes_prob": c["stat_prob"], "confidence": "medium",
+                      "headline": f"{c['asset']} finishes {rel} ${c['target']:,.6g}",
+                      "win_condition": f"{c['asset']}'s price at the end of this 15-minute window is {rel} "
+                                       f"${c['target']:,.6g}.",
+                      "why": f"{c['asset']} is already {abs(c['pct_vs_target']):.2f}% {where} the target with about "
+                             f"{c['minutes_left']:.0f} minutes left, and it usually moves only about "
+                             f"{c['vol_1m_pct']:.3f}% a minute, so it would need an unusually big move to flip.",
+                      "risk": "A sudden sharp move in the last few minutes could flip it."})
+    return {"picks": picks, "summary": ""}
 
 
 def build_picks(result, candidates):
@@ -521,7 +547,8 @@ def post_discord(webhook, picks, summary, model, dry_run):
         })
     payload = {
         "username": "Kalshi AI Picks",
-        "content": (f"## AI picks — 15-min crypto & commodities + sports\n{summary}\n{GUIDE}\n-# Model: {model}")[:2000],
+        "content": (f"## AI picks — 15-min crypto & commodities{' + sports' if any(p['sports'] for p in picks) else ''}"
+                    f"\n{summary}\n{GUIDE}\n-# Model: {model}")[:2000],
         "embeds": embeds,
         "allowed_mentions": {"parse": []},
     }
@@ -539,20 +566,27 @@ def post_discord(webhook, picks, summary, model, dry_run):
 def run_once(args):
     state = load_state()
     recent = {t for t, ts in state.get("posted", {}).items() if time.time() - ts < args.repeat_hours * 3600}
+    window = time.time() if args.no_wait else target_window(args.window_end)
+    # sports picks join the post on the hour (the :00 window); the other quarter hours are 15-minute markets only
+    with_sports = args.sports_series > 0 and (args.sports_every_run or time.gmtime(window).tm_min == 0)
     candidates = []
-    if args.sports_series > 0:
+    if with_sports:
         candidates = fetch_sports(args.sports_series, args.sports_horizon, args.sports_min_volume, 2,
                                   args.sports_rows, args.sports_min_hours, recent)
         print(f"{len(candidates)} sports candidates", file=sys.stderr)
     if not args.no_wait:
-        wait_for_window(args.window_start, args.window_end)
+        wait_for_window(window, args.window_start)
     fast = fetch_fast(args.min_minutes_left, recent)
     print(f"{len(fast)} 15-minute crypto/commodity candidates", file=sys.stderr)
     candidates += fast
     if not candidates:
-        print("no liquid markets right now; skipping", file=sys.stderr)
+        print("no pickable markets right now; skipping", file=sys.stderr)
         return
-    result, model = ask_llm(candidates, args.picks + 4)  # spares, since stale or off-side picks get dropped
+    try:
+        result, model = ask_llm(candidates, args.picks + 4)  # spares, since stale or off-side picks get dropped
+    except RuntimeError as e:
+        print(f"warn: {e}; posting rule-based write-ups instead", file=sys.stderr)
+        result, model = plain_picks(fast), "rule-based (free AI limit reached)"
     picks = []
     for p in build_picks(result, candidates):
         if not p["sports"]:
@@ -560,9 +594,9 @@ def run_once(args):
             if not p:
                 continue
         picks.append(p)
-    picks = choose(picks, args.picks, args.min_each)
+    picks = choose(picks, args.picks, args.min_each if with_sports else 0)
     if not picks:
-        print("model returned no valid picks", file=sys.stderr)
+        print("no valid picks this time", file=sys.stderr)
         return
     if post_discord(env("DISCORD_WEBHOOK_URL"), picks, result.get("summary", ""), model, args.dry_run):
         save_state(state, picks)
@@ -573,12 +607,14 @@ def main():
     ap.add_argument("--picks", type=int, default=int(env("NUM_PICKS", 5)))
     ap.add_argument("--window-start", type=float, default=float(env("WINDOW_START_MIN", 2)),
                     help="post no earlier than N minutes into a 15-minute window")
-    ap.add_argument("--window-end", type=float, default=float(env("WINDOW_END_MIN", 5)),
+    ap.add_argument("--window-end", type=float, default=float(env("WINDOW_END_MIN", 8)),
                     help="if later than N minutes into a window, wait for the next one")
     ap.add_argument("--min-minutes-left", type=float, default=float(env("MIN_MINUTES_LEFT", 4)))
     ap.add_argument("--no-wait", action="store_true", help="don't wait for the start of a 15-minute window")
     ap.add_argument("--sports-series", type=int, default=int(env("SPORTS_SERIES", 200)),
                     help="scan this many of the most-traded Kalshi sports series (0 disables sports)")
+    ap.add_argument("--sports-every-run", action="store_true",
+                    help="include sports in every post (default: only the post for the :00 window)")
     ap.add_argument("--sports-horizon", type=float, default=float(env("SPORTS_HORIZON_HOURS", 36)))
     ap.add_argument("--sports-min-hours", type=float, default=float(env("SPORTS_MIN_HOURS", 2.5)),
                     help="skip games ending sooner than this (likely already in progress)")
