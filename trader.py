@@ -60,7 +60,24 @@ MAX_DAILY_SPEND = float(env("MAX_DAILY_SPEND", "100"))
 ENTRY_MIN_LEFT = float(env("ENTRY_MIN_LEFT", "7"))          # minutes before settle
 ENTRY_BAND = float(env("ENTRY_BAND", "1.0"))                # evaluate +-1 min
 STATE_FILE = env("TRADER_STATE_FILE", "trader-state.json")
+LOCK_FILE = env("TRADER_LOCK_FILE", "trader.lock")
 POLL_SECONDS = int(env("TRADER_POLL_SECONDS", "20"))
+
+
+def _acquire_lock():
+    """OS-level file lock so only one trader instance can run at a time."""
+    fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
 
 # crypto 15-min series only — the backtest covered these; commodities need a
 # different settlement-feed sanity check before trading
@@ -309,6 +326,8 @@ def main():
     ap.add_argument("--once", action="store_true", help="single scan then exit")
     args = ap.parse_args()
     args.paper = not (args.demo or args.live)
+    if _acquire_lock() is None:
+        sys.exit(f"another trader instance is already running (lock: {LOCK_FILE})")
 
     if args.live and env("PAPER", "true").lower() != "false":
         sys.exit("refusing --live while PAPER!=false in .env (set PAPER=false when ready)")
