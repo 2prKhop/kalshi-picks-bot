@@ -174,7 +174,13 @@ def fast_candidate(m, series, asset, cat, min_minutes, now):
     }
 
 
-def fast_side(c, lo=0.55, hi=0.92):
+FAST_LO = float(env("FAST_LO", "0.55"))    # only pick sides costing/estimated in this band
+FAST_HI = float(env("FAST_HI", "0.92"))
+MIN_EDGE = float(env("MIN_EDGE", "0.0"))   # model chance must beat the ask by at least this;
+                                         # 24h backtest showed higher cutoffs win LESS often
+
+
+def fast_side(c, lo=FAST_LO, hi=FAST_HI, min_edge=MIN_EDGE):
     """(side, chance, cost) for the side that both the market price and the price model favour, else None.
 
     In a backtest of 400+ settled 15-minute markets these won ~80% of the time, while long shots the model
@@ -184,7 +190,7 @@ def fast_side(c, lo=0.55, hi=0.92):
     if sp is None:
         return None
     for side, chance, cost in (("yes", sp, c["yes_ask"]), ("no", 1 - sp, c["no_ask"])):
-        if chance >= lo and lo <= cost <= hi and chance >= cost:
+        if chance >= lo and lo <= cost <= hi and chance - cost >= min_edge:
             return side, chance, cost
     return None
 
@@ -415,7 +421,7 @@ def ask_llm(candidates, n, attempts=3):
 def _ask_llm(candidates, n):
     key = env("AI_API_KEY") or env("OPENAI_API_KEY") or env("ANTHROPIC_API_KEY")
     if not key:
-        sys.exit("Set AI_API_KEY (Gemini, Groq, OpenRouter, OpenAI or Anthropic key)")
+        raise RuntimeError("no AI key set (AI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY)")
     blank = lambda v, fmt="{}": "" if v is None else fmt.format(v)  # noqa: E731
     fast = ["ticker|asset|target|minutes_left|yes_bid|yes_ask|price_now|now_vs_target|typical_1min_move|change_15m|"
             "change_60m|pick|pick_chance"]
@@ -625,7 +631,7 @@ def run_once(args):
         result, model = ask_llm(candidates, args.picks + 4)  # spares, since stale or off-side picks get dropped
     except RuntimeError as e:
         print(f"warn: {e}; posting rule-based write-ups instead", file=sys.stderr)
-        result, model = plain_picks(fast), "rule-based (free AI limit reached)"
+        result, model = plain_picks(fast), "rule-based"
     picks = []
     for p in build_picks(result, candidates):
         if not p["sports"]:
