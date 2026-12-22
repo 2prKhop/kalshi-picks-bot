@@ -85,18 +85,23 @@ def kucoin_1m(symbol, start_s, end_s):
 
 def contract_quotes(series, ticker, pick_ts):
     """(yes_ask, yes_bid) close at the pick minute, or (None, None)."""
+    q = window_quotes(series, ticker, pick_ts - 60, pick_ts + 60).get(
+        pick_ts - pick_ts % 60)
+    return q if q else (None, None)
+
+
+def window_quotes(series, ticker, start_ts, end_ts):
+    """{minute_epoch: (yes_ask, yes_bid)} closes across the range."""
     d = get_json(f"{KALSHI}/series/{series}/markets/{ticker}/candlesticks",
-                 {"start_ts": pick_ts - 60, "end_ts": pick_ts + 60, "period_interval": 1})
-    best, best_dt = None, 999
-    for c in d.get("candlesticks", []):
-        dt = abs(c["end_period_ts"] - pick_ts)
-        if dt < best_dt:
-            best, best_dt = c, dt
-    if not best or best_dt > 120:
-        return None, None
-    ya, yb = best.get("yes_ask") or {}, best.get("yes_bid") or {}
+                 {"start_ts": start_ts, "end_ts": end_ts, "period_interval": 1})
+    out = {}
     close = lambda o: float(o["close_dollars"]) if o.get("close_dollars") else None
-    return close(ya), close(yb)
+    for c in d.get("candlesticks", []):
+        ya = close(c.get("yes_ask") or {})
+        yb = close(c.get("yes_bid") or {})
+        if ya is not None and yb is not None:
+            out[c["end_period_ts"] - c["end_period_ts"] % 60] = (ya, yb)
+    return out
 
 
 def fast_side_eval(chance_yes, yes_ask, yes_bid, min_edge):
@@ -111,11 +116,13 @@ def fast_side_eval(chance_yes, yes_ask, yes_bid, min_edge):
     return None
 
 
-def collect_rows(hours):
-    """Replay settled markets once; return raw (series, side, chance, cost, win) rows."""
+def collect_rows(hours, pick_offsets=(PICK_MIN_INTO_WINDOW,)):
+    """Replay settled markets; evaluate the rule at each minute-offset into the window.
+
+    Returns rows with "offset" = minutes into the 15-min window the pick was made.
+    """
     now = time.time()
     min_close = int(now - hours * 3600)
-    pick_offset = int(PICK_MIN_INTO_WINDOW * 60)
     rows = []
     for series, ksym in SERIES_TO_KUCOIN.items():
         try:
@@ -137,31 +144,42 @@ def collect_rows(hours):
         for m in markets:
             close_ts = datetime.fromisoformat(
                 m["close_time"].replace("Z", "+00:00")).timestamp()
-            pick_ts = int(close_ts - WINDOW_S + pick_offset)
-            minutes_left = (close_ts - pick_ts) / 60
-            minute = pick_ts - pick_ts % 60
-            hist = [v for k, v in sorted(px.items()) if k <= minute]
-            if len(hist) < 10:
-                continue
-            price = hist[-1]
-            rets = [math.log(b / a) for a, b in zip(hist[-61:], hist[-61:][1:]) if a and b]
-            if len(rets) < 5:
-                continue
-            vol_1m = math.sqrt(sum(r * r for r in rets) / len(rets))
+            win_start = close_ts - WINDOW_S
             try:
-                ya, yb = contract_quotes(series, m["ticker"], pick_ts)
+                quotes = window_quotes(series, m["ticker"],
+                                       int(win_start - 60), int(close_ts + 60))
             except Exception:
-                ya = yb = None
-            sp = bot.up_prob(price, float(m["floor_strike"]), minutes_left, vol_1m)
-            if sp is None or ya is None or yb is None:
+                quotes = {}
+            if not quotes:
                 continue
-            no_ask = 1 - yb
-            for side, chance, cost in (("yes", sp, ya), ("no", 1 - sp, no_ask)):
-                if chance >= bot.FAST_LO and bot.FAST_LO <= cost <= bot.FAST_HI:
-                    rows.append({"series": series, "ticker": m["ticker"], "side": side,
-                                 "chance": chance, "cost": cost, "edge": chance - cost,
-                                 "win": m["result"] == side})
-                    break
+            for off in pick_offsets:
+                pick_ts = int(win_start + off * 60)
+                minutes_left = (close_ts - pick_ts) / 60
+                minute = pick_ts - pick_ts % 60
+                hist = [v for k, v in sorted(px.items()) if k <= minute]
+                if len(hist) < 10:
+                    continue
+                price = hist[-1]
+                rets = [math.log(b / a) for a, b in zip(hist[-61:], hist[-61:][1:]) if a and b]
+                if len(rets) < 5:
+                    continue
+                vol_1m = math.sqrt(sum(r * r for r in rets) / len(rets))
+                # nearest quote within 2 minutes of the pick time
+                q = min(quotes.items(), key=lambda kv: abs(kv[0] - minute))
+                if abs(q[0] - minute) > 120:
+                    continue
+                ya, yb = q[1]
+                sp = bot.up_prob(price, float(m["floor_strike"]), minutes_left, vol_1m)
+                if sp is None:
+                    continue
+                no_ask = 1 - yb
+                for side, chance, cost in (("yes", sp, ya), ("no", 1 - sp, no_ask)):
+                    if chance >= bot.FAST_LO and bot.FAST_LO <= cost <= bot.FAST_HI:
+                        rows.append({"series": series, "ticker": m["ticker"],
+                                     "offset": off, "side": side, "chance": chance,
+                                     "cost": cost, "edge": chance - cost,
+                                     "win": m["result"] == side})
+                        break
             time.sleep(0.05)
         print(f"{series}: {n_markets} settled", file=sys.stderr)
     return rows
@@ -172,9 +190,12 @@ def main():
     ap.add_argument("--hours", type=float, default=24)
     ap.add_argument("--min-edge", type=float, default=None,
                     help="report only this cutoff (default: table of cutoffs)")
+    ap.add_argument("--sweep-timing", action="store_true",
+                    help="evaluate picks at several minutes-into-window offsets")
     args = ap.parse_args()
 
-    rows = collect_rows(args.hours)
+    offsets = (4, 8, 11, 12.5) if args.sweep_timing else (PICK_MIN_INTO_WINDOW,)
+    rows = collect_rows(args.hours, offsets)
     if not rows:
         print("no data")
         return
@@ -187,7 +208,18 @@ def main():
               f"{wins/len(rs)*100:5.1f}%  pnl ${pnl:+7.2f}  "
               f"avg cost {sum(r['cost'] for r in rs)/len(rs)*100:.0f}c")
 
-    if args.min_edge is not None:
+    if args.sweep_timing:
+        for off in offsets:
+            rs = [r for r in rows if r["offset"] == off]
+            if rs:
+                report(rs, f"{off}min in ({15-off:.0f}m left)")
+        print("\nper-series (all offsets):")
+        by = {}
+        for r in rows:
+            by.setdefault(r["series"], []).append(r)
+        for s, rs in sorted(by.items(), key=lambda kv: -len(kv[1])):
+            report(rs, f"  {s}")
+    elif args.min_edge is not None:
         rs = [r for r in rows if r["edge"] >= args.min_edge]
         report(rs, f"edge>={args.min_edge}")
     else:
