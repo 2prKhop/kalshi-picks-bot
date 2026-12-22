@@ -263,7 +263,6 @@ def grade(state):
 def tick(args, client, state):
     """One scan: grade settled trades, then enter qualifying markets in the band."""
     grade(state)
-    traded_today = daily_spent(state)
     now = time.time()
     win_start = now - now % bot.WINDOW_S
     window_key = str(int(win_start))
@@ -281,7 +280,7 @@ def tick(args, client, state):
         if trades_this_window >= MAX_TRADES_PER_WINDOW:
             log.info("window cap reached (%d)", MAX_TRADES_PER_WINDOW)
             break
-        if traded_today + ORDER_USDT > MAX_DAILY_SPEND:
+        if daily_spent(state) + ORDER_USDT > MAX_DAILY_SPEND:
             log.info("daily spend cap reached ($%.0f)", MAX_DAILY_SPEND)
             break
 
