@@ -1,3 +1,7 @@
 __pycache__/
 .env
 state.json
+
+*.pem
+trader-state.json
+trader.log
