@@ -5,3 +5,4 @@ state.json
 *.pem
 trader-state.json
 trader.log
+trader.lock
