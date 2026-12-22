@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -173,7 +174,7 @@ def fast_candidate(m, series, asset, cat, min_minutes, now):
     }
 
 
-def fast_side(c, lo=0.6, hi=0.9):
+def fast_side(c, lo=0.55, hi=0.92):
     """(side, chance, cost) for the side that both the market price and the price model favour, else None.
 
     In a backtest of 400+ settled 15-minute markets these won ~80% of the time, while long shots the model
@@ -632,6 +633,11 @@ def run_once(args):
             if not p:
                 continue
         picks.append(p)
+    have = {p["ticker"] for p in picks}  # rule-passing 15-min markets the AI skipped still get posted
+    for p in build_picks(plain_picks([c for c in fast if c["ticker"] not in have]), candidates):
+        p = refresh(p, args.min_minutes_left)
+        if p:
+            picks.append(p)
     picks = choose(picks, args.picks, args.min_each if with_sports else 0)
     if not picks:
         print("no valid picks this time", file=sys.stderr)
@@ -641,10 +647,23 @@ def run_once(args):
         save_state(state, picks)
 
 
+def code_updated():
+    """True when main has moved past the commit this GitHub Actions run started from."""
+    sha = os.environ.get("GITHUB_SHA")
+    if not sha:
+        return False
+    try:
+        out = subprocess.run(["git", "ls-remote", "origin", "refs/heads/main"], capture_output=True, text=True,
+                             timeout=30).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(out) and out[0] != sha
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--picks", type=int, default=int(env("NUM_PICKS", 5)))
-    ap.add_argument("--window-start", type=float, default=float(env("WINDOW_START_MIN", 2)),
+    ap.add_argument("--window-start", type=float, default=float(env("WINDOW_START_MIN", 4)),
                     help="post no earlier than N minutes into a 15-minute window")
     ap.add_argument("--window-end", type=float, default=float(env("WINDOW_END_MIN", 8)),
                     help="if later than N minutes into a window, wait for the next one")
@@ -680,6 +699,9 @@ def main():
         period = args.loop * 60
         nxt = time.time() - time.time() % period + period  # next window start, so each window gets one post
         if nxt + (args.window_start + 2) * 60 > deadline:
+            break
+        if code_updated():
+            print("new code pushed; handing over to a fresh run", file=sys.stderr)
             break
         time.sleep(max(0, nxt - time.time()))
 

@@ -30,7 +30,7 @@ python bot.py --loop 15          # post every 15 minutes
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
 | `--picks` | `NUM_PICKS` | 5 | Picks per post |
-| `--window-start` | `WINDOW_START_MIN` | 2 | Post no earlier than N min into a 15-minute window |
+| `--window-start` | `WINDOW_START_MIN` | 4 | Post no earlier than N min into a 15-minute window |
 | `--window-end` | `WINDOW_END_MIN` | 8 | If later than N min into a window, wait for the next one |
 | `--min-minutes-left` | `MIN_MINUTES_LEFT` | 4 | Skip 15-minute markets with less time left |
 | `--no-wait` | | | Post immediately instead of lining up with a window |
