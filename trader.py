@@ -59,6 +59,8 @@ MAX_TRADES_PER_WINDOW = int(env("MAX_TRADES_PER_WINDOW", "3"))
 MAX_DAILY_SPEND = float(env("MAX_DAILY_SPEND", "100"))
 ENTRY_MIN_LEFT = float(env("ENTRY_MIN_LEFT", "7"))          # minutes before settle
 ENTRY_BAND = float(env("ENTRY_BAND", "1.0"))                # evaluate +-1 min
+MIN_COST = float(env("MIN_COST", "0.62"))                   # skip entries outside the
+MAX_COST = float(env("MAX_COST", "0.86"))                   # profitable cost band
 STATE_FILE = env("TRADER_STATE_FILE", "trader-state.json")
 LOCK_FILE = env("TRADER_LOCK_FILE", "trader.lock")
 POLL_SECONDS = int(env("TRADER_POLL_SECONDS", "20"))
@@ -120,9 +122,10 @@ class KalshiClient:
                     time.sleep(delay)
                     delay *= 2
                     continue
-                r.raise_for_status()
+                if r.status_code >= 400:
+                    raise RuntimeError(f"{r.status_code} {path}: {r.text[:200]}")
                 return r.json()
-            except requests.HTTPError:
+            except RuntimeError:
                 raise
             except requests.RequestException:
                 if attempt + 1 >= retries:
@@ -235,8 +238,19 @@ def to_pick(c, side, cost, chance):
             "risk": "A sharp last-minute move could flip it."}
 
 
-def grade(state):
-    """Settle open trades against Kalshi results; update record + paper PnL."""
+def post_text(msg):
+    wh = env("DISCORD_WEBHOOK_URL")
+    if not wh:
+        return
+    try:
+        HTTP.post(wh, json={"content": msg[:1900],
+                            "allowed_mentions": {"parse": []}}, timeout=15)
+    except Exception as e:
+        log.warning("discord settle post failed: %s", e)
+
+
+def grade(state, mode=""):
+    """Settle open trades against Kalshi results; update record + PnL."""
     record, still_open = state.setdefault("record", {}), []
     for p in state.get("open", []):
         try:
@@ -251,8 +265,12 @@ def grade(state):
             wl[0 if win else 1] += 1
             pnl = (1 - p["cost"]) * p["count"] if win else -p["cost"] * p["count"]
             record["paper_pnl"] = round(record.get("paper_pnl", 0) + pnl, 4)
-            log.info("SETTLED %s %s -> %s (%+.2f usd paper)", p["side"].upper(),
+            log.info("SETTLED %s %s -> %s (%+.2f usd)", p["side"].upper(),
                      p["ticker"], "WIN" if win else "LOSS", pnl)
+            post_text(f"**{p['side'].upper()} "
+                      f"{p['ticker'].split('-')[0].removeprefix('KX').removesuffix('15M')}** "
+                      f"{'WON' if win else 'LOST'} {pnl:+.2f} usd "
+                      f"— {mode} record {wl[0]}-{wl[1]}, pnl {record['paper_pnl']:+.2f}")
         elif m.get("status") not in ("finalized", "settled") and \
                 time.time() - p["ts"] < 3 * 86400:
             still_open.append(p)
@@ -262,7 +280,7 @@ def grade(state):
 
 def tick(args, client, state):
     """One scan: grade settled trades, then enter qualifying markets in the band."""
-    grade(state)
+    grade(state, "paper" if args.paper else "live")
     now = time.time()
     win_start = now - now % bot.WINDOW_S
     window_key = str(int(win_start))
@@ -277,6 +295,8 @@ def tick(args, client, state):
         if not q:
             continue
         side, chance, cost = q
+        if not (MIN_COST <= cost <= MAX_COST):
+            continue
         if trades_this_window >= MAX_TRADES_PER_WINDOW:
             log.info("window cap reached (%d)", MAX_TRADES_PER_WINDOW)
             break
@@ -291,7 +311,14 @@ def tick(args, client, state):
             log.info("[PAPER] %s x%d %s @%.0fc (model %.0f%%)",
                      side.upper(), count, c["ticker"], cost * 100, chance * 100)
         else:
-            order = client.buy(c["ticker"], side, count, cost)
+            try:
+                order = client.buy(c["ticker"], side, count, cost)
+            except Exception as e:
+                log.warning("order failed %s: %s", c["ticker"], e)
+                state["traded"][c["ticker"]] = window_key
+                if "insufficient_balance" in str(e):
+                    break
+                continue
             log.info("FILLED %s x%d %s: %s", side.upper(), order["fill_count"],
                      c["ticker"], order["status"])
         if order.get("fill_count", 0) <= 0:
@@ -309,7 +336,7 @@ def tick(args, client, state):
                 bot.post_discord(env("DISCORD_WEBHOOK_URL"),
                                  [to_pick(c, side, cost, chance)],
                                  "", "live trader" if not args.paper else "paper trader",
-                                 False, state.get("record"))
+                                 False, {"15-min": state.get("record", {}).get("trades", [0, 0])})
             except Exception as e:
                 log.warning("discord post failed: %s", e)
 
@@ -325,6 +352,9 @@ def main():
     ap.add_argument("--once", action="store_true", help="single scan then exit")
     args = ap.parse_args()
     args.paper = not (args.demo or args.live)
+    global STATE_FILE
+    if not env("TRADER_STATE_FILE"):
+        STATE_FILE = f"trader-{'live' if args.live else 'demo' if args.demo else 'paper'}-state.json"
     if _acquire_lock() is None:
         sys.exit(f"another trader instance is already running (lock: {LOCK_FILE})")
 
